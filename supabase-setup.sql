@@ -37,6 +37,8 @@ create index if not exists vocab_words_sync_idx
 -- "add column if not exists" also updates a database made with an older version of this file.
 alter table public.vocab_words add column if not exists synonyms text not null default '';
 alter table public.vocab_words add column if not exists antonyms text not null default '';
+-- Pronunciation (added later): IPA, e.g. '/səˈsteɪnəbl/'
+alter table public.vocab_words add column if not exists pronunciation text not null default '';
 
 -- ---------------------------------------------------------------------
 -- 2. HISTORY – cards studied per day, one row per device

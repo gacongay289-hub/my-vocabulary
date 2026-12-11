@@ -172,6 +172,15 @@
   .answer-example { margin-top: 6px; font-style: italic; color: #374151; }
   /* Synonyms (≈) and antonyms (≠) */
   .card-question { font-size: 0.95rem; font-weight: 500; color: var(--muted); margin-top: 8px; }
+  /* Pronunciation (IPA) */
+  .card-ipa { font-size: 1.1rem; font-weight: 400; color: var(--muted); margin-top: 4px; font-family: "Segoe UI", "Lucida Sans Unicode", "Arial Unicode MS", sans-serif; }
+  .answer-ipa, .ipa { color: var(--muted); font-family: "Segoe UI", "Lucida Sans Unicode", "Arial Unicode MS", sans-serif; }
+  .answer-ipa { margin: 2px 0 4px; }
+  .ipa { font-size: 0.9rem; }
+  .ipa-input { font-family: "Segoe UI", "Lucida Sans Unicode", "Arial Unicode MS", sans-serif; }
+  .ipa-keys { display: flex; flex-wrap: wrap; gap: 4px; margin: -6px 0 6px; }
+  .ipa-keys button { min-width: 34px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font: inherit; font-size: 0.95rem; cursor: pointer; }
+  .ipa-keys button:active { background: var(--primary-soft); }
   .answer-pair { font-size: 1.1rem; font-weight: 700; color: var(--primary); margin-bottom: 6px; }
   .answer-links, .word-links { font-size: 0.88rem; color: #374151; margin-top: 4px; }
   .muted { color: var(--muted); }
@@ -349,6 +358,18 @@
         <input type="text" id="fEnglish" required placeholder="e.g. sustainable" autocapitalize="none">
       </label>
 
+      <label>Pronunciation (optional)
+        <input type="text" id="fPronunciation" class="ipa-input" placeholder="e.g. /səˈsteɪnəbl/" autocapitalize="none" spellcheck="false">
+      </label>
+      <div class="ipa-keys" id="ipaKeys">
+        <button type="button" data-ipa="ˈ" title="main stress">ˈ</button><button type="button" data-ipa="ˌ" title="second stress">ˌ</button><button type="button" data-ipa="ː" title="long sound">ː</button>
+        <button type="button" data-ipa="ə">ə</button><button type="button" data-ipa="ɪ">ɪ</button><button type="button" data-ipa="iː">iː</button><button type="button" data-ipa="ʊ">ʊ</button><button type="button" data-ipa="uː">uː</button>
+        <button type="button" data-ipa="æ">æ</button><button type="button" data-ipa="ʌ">ʌ</button><button type="button" data-ipa="ɑː">ɑː</button><button type="button" data-ipa="ɒ">ɒ</button><button type="button" data-ipa="ɔː">ɔː</button><button type="button" data-ipa="ɜː">ɜː</button>
+        <button type="button" data-ipa="eɪ">eɪ</button><button type="button" data-ipa="aɪ">aɪ</button><button type="button" data-ipa="ɔɪ">ɔɪ</button><button type="button" data-ipa="əʊ">əʊ</button><button type="button" data-ipa="aʊ">aʊ</button><button type="button" data-ipa="ɪə">ɪə</button><button type="button" data-ipa="eə">eə</button>
+        <button type="button" data-ipa="θ">θ</button><button type="button" data-ipa="ð">ð</button><button type="button" data-ipa="ʃ">ʃ</button><button type="button" data-ipa="ʒ">ʒ</button><button type="button" data-ipa="tʃ">tʃ</button><button type="button" data-ipa="dʒ">dʒ</button><button type="button" data-ipa="ŋ">ŋ</button>
+      </div>
+      <p class="hint form-note">Tip: copy it from the Cambridge Dictionary, or tap the symbols above. It is shown under the big word on the card.</p>
+
       <div class="row-2">
         <label>Part of speech
           <select id="fPos"></select>
@@ -407,10 +428,10 @@
     <!-- Add many synonyms / antonyms at once (e.g. your synonym table after a Reading lesson) -->
     <div class="panel" id="bulkPanel">
       <h3>📋 Add many synonyms / antonyms at once</h3>
-      <p class="hint">One line per word: <b>word = synonyms != antonyms</b>. Vietnamese is optional, after a colon.
+      <p class="hint">One line per word: <b>word = synonyms != antonyms</b>. Pronunciation /…/ and Vietnamese (after a colon) are optional.
         A word you already have is updated; a new word is added.</p>
       <pre class="bulk-example">reduce = cut down on, decrease != increase
-harmful : có hại = damaging, detrimental != beneficial
+harmful /ˈhɑːmfəl/ : có hại = damaging, detrimental != beneficial
 a large number of = many, numerous</pre>
       <textarea id="bulkText" rows="6" placeholder="reduce = cut down on, decrease != increase"></textarea>
       <label>Topic for new words (optional)

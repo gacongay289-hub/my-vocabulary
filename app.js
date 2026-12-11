@@ -155,6 +155,14 @@ function cleanList(text) {
   return joinList(splitList(text));
 }
 
+// Pronunciation as shown: "səˈsteɪnəbl" -> "/səˈsteɪnəbl/" ([…] and /…/ are kept as typed)
+function formatIpa(text) {
+  const ipa = String(text || '').trim();
+  if (!ipa) return '';
+  if (ipa.startsWith('/') || ipa.startsWith('[')) return ipa;
+  return '/' + ipa + '/';
+}
+
 function randomItem(items) {
   return items[Math.floor(Math.random() * items.length)];
 }
@@ -328,6 +336,8 @@ const vocabDb = {
    Word record:
    {
      id, english, vietnamese, pos, topic, example,
+     pronunciation: '' (IPA, e.g. "/səˈsteɪnəbl/"),
+     synonyms: '' / antonyms: '' (lists separated by commas),
      image: Blob | null, imagePath: '' (file path in the cloud),
      audio: Blob | null, audioPath: '',
      createdAt: timestamp,
@@ -363,6 +373,7 @@ function normalizeWordRecord(raw) {
     pos: raw.pos || 'other',
     topic: String(raw.topic || '').trim(),
     example: String(raw.example || '').trim(),
+    pronunciation: String(raw.pronunciation || '').trim(),   // IPA, e.g. "/səˈsteɪnəbl/"
     synonyms: cleanList(raw.synonyms),            // "cut down on, decrease"
     antonyms: cleanList(raw.antonyms),            // "increase"
     image: raw.image || null,
@@ -1374,24 +1385,35 @@ function renderCardFace() {
     prompt.textContent = '🎧 Listen and choose the meaning';
     prompt.classList.add('listen');
   } else if (mode === 'syn') {
-    setPromptText(prompt, current.item.prompt, 'Which word has the SAME meaning?');
+    // the big text is the synonym, not the word: its pronunciation would not fit (shown after answering)
+    setPromptText(prompt, current.item.prompt, '', 'Which word has the SAME meaning?');
   } else if (mode === 'ant') {
-    setPromptText(prompt, word.english, 'Which word means the OPPOSITE?');
+    setPromptText(prompt, word.english, word.pronunciation, 'Which word means the OPPOSITE?');
   } else {
-    prompt.textContent = word.english;          // EN → VI, or Listening after answering
+    // EN → VI, or Listening after answering: pronunciation under the big word
+    setPromptText(prompt, word.english, word.pronunciation, '');
   }
 
   // 🔊 button
   byId('btnReplay').classList.toggle('hidden', !revealed && !canHearBeforeAnswer(mode));
 }
 
-// Big text + a small question line under it (built with textContent: never run as HTML)
-function setPromptText(prompt, text, question) {
+// Big text, then (if any) its pronunciation and a small question line under it.
+// Built with textContent: what you typed is never run as HTML.
+function setPromptText(prompt, text, pronunciation, question) {
   prompt.textContent = text;
-  const line = document.createElement('div');
-  line.className = 'card-question';
-  line.textContent = question;
-  prompt.appendChild(line);
+  if (pronunciation) {
+    const ipaLine = document.createElement('div');
+    ipaLine.className = 'card-ipa';
+    ipaLine.textContent = formatIpa(pronunciation);
+    prompt.appendChild(ipaLine);
+  }
+  if (question) {
+    const questionLine = document.createElement('div');
+    questionLine.className = 'card-question';
+    questionLine.textContent = question;
+    prompt.appendChild(questionLine);
+  }
 }
 
 function renderOptions() {
@@ -1545,6 +1567,7 @@ function renderFeedback(isCorrect, chosen, card, scheduleText) {
     <div class="answer">
       ${pairHtml}
       <div class="answer-english">${escapeHtml(word.english)} <span class="pos">${escapeHtml(word.pos)}</span></div>
+      ${word.pronunciation ? '<div class="answer-ipa">' + escapeHtml(formatIpa(word.pronunciation)) + '</div>' : ''}
       ${vietnameseHtml}
       ${exampleHtml}
       ${linksHtml}
@@ -1662,6 +1685,7 @@ function startEditWord(id) {
   byId('fTopic').value = word.topic;
   byId('fVietnamese').value = word.vietnamese;
   byId('fExample').value = word.example;
+  setFieldValue('fPronunciation', word.pronunciation);
   setFieldValue('fSynonyms', word.synonyms);
   setFieldValue('fAntonyms', word.antonyms);
   byId('formTitle').textContent = 'Edit word';
@@ -1690,15 +1714,24 @@ async function saveWordFromForm(event) {
   const english = byId('fEnglish').value.trim();
   const vietnamese = byId('fVietnamese').value.trim();
   const pos = byId('fPos').value;
+  const editingId = app.form.editingId;
+  const editedWord = editingId ? app.words.find(item => item.id === editingId) : null;
+
+  // A field missing from the page (an older cached index.html) keeps the value the word already has
+  function formOrKept(fieldId, propertyName) {
+    if (byId(fieldId)) return fieldValue(fieldId);
+    return editedWord ? editedWord[propertyName] : '';
+  }
+  const pronunciation = formOrKept('fPronunciation', 'pronunciation').trim();
   // A synonym / antonym that is the word itself makes no sense: drop it
-  const synonyms = cleanList(removeText(splitList(fieldValue('fSynonyms')), english));
-  const antonyms = cleanList(removeText(splitList(fieldValue('fAntonyms')), english));
+  const synonyms = cleanList(removeText(splitList(formOrKept('fSynonyms', 'synonyms')), english));
+  const antonyms = cleanList(removeText(splitList(formOrKept('fAntonyms', 'antonyms')), english));
+
   // Vietnamese is needed for EN ↔ VI and 🎧 cards; a word with only ≈ / ≠ is OK too
   if (!english || (!vietnamese && !synonyms && !antonyms)) {
     showToast('Please fill in English and Vietnamese (or at least one synonym / antonym)');
     return;
   }
-  const editingId = app.form.editingId;
 
   // Same English + same part of speech already saved? Ask first.
   const duplicate = app.words.find(word =>
@@ -1725,6 +1758,7 @@ async function saveWordFromForm(event) {
   word.pos = pos;
   word.topic = byId('fTopic').value.trim();
   word.example = byId('fExample').value.trim();
+  word.pronunciation = pronunciation;
   word.synonyms = synonyms;
   word.antonyms = antonyms;
 
@@ -1765,6 +1799,16 @@ async function saveWordFromForm(event) {
   }
 }
 
+// Put text where the cursor is in an input (used by the IPA symbol buttons)
+function insertAtCursor(input, text) {
+  if (!input) return;
+  const start = input.selectionStart === null ? input.value.length : input.selectionStart;
+  const end = input.selectionEnd === null ? input.value.length : input.selectionEnd;
+  input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  input.focus();
+  input.setSelectionRange(start + text.length, start + text.length);
+}
+
 // ['reduce', 'decrease'] without 'Reduce' -> ['decrease']
 function removeText(items, text) {
   const key = normalizeText(text);
@@ -1774,7 +1818,8 @@ function removeText(items, text) {
 /* ---------- Add many synonyms / antonyms at once ----------
    One line per word:   word [: Vietnamese] = synonyms != antonyms
      reduce = cut down on, decrease != increase
-     harmful : có hại = damaging, detrimental != beneficial
+     harmful /ˈhɑːmfəl/ : có hại = damaging, detrimental != beneficial
+   Pronunciation /…/ and Vietnamese (after a colon) are optional.
    "=" and "!=" (also ≠ or <>) can come in any order; both are optional, but one is needed. */
 
 function parseBulkLine(line) {
@@ -1791,6 +1836,14 @@ function parseBulkLine(line) {
     } else {
       antonyms.push(...items);
     }
+  }
+
+  // Optional pronunciation /…/ or […] – taken out first, because it may contain ":" (e.g. /ˈhɑ:mfəl/)
+  let pronunciation = '';
+  const ipaMatch = head.match(/\/[^\/]+\/|\[[^\]]+\]/);
+  if (ipaMatch) {
+    pronunciation = ipaMatch[0];
+    head = head.slice(0, ipaMatch.index) + ' ' + head.slice(ipaMatch.index + ipaMatch[0].length);
   }
 
   // Optional Vietnamese after a colon: "harmful : có hại"
@@ -1811,6 +1864,7 @@ function parseBulkLine(line) {
   return {
     english: english,
     vietnamese: vietnamese,
+    pronunciation: pronunciation,
     synonyms: removeText(synonyms, english),
     antonyms: removeText(antonyms, english)
   };
@@ -1850,6 +1904,9 @@ async function bulkAddLinks() {
     word.antonyms = cleanList(word.antonyms + ',' + parsed.antonyms.join(','));
     if (parsed.vietnamese && !word.vietnamese) {
       word.vietnamese = parsed.vietnamese;
+    }
+    if (parsed.pronunciation && !word.pronunciation) {
+      word.pronunciation = parsed.pronunciation;
     }
     markChanged(word);
     if (!changedWords.includes(word)) {
@@ -2019,6 +2076,10 @@ function renderWordList() {
     if (word.topic) {
       topicTag = '<span class="tag">' + escapeHtml(word.topic) + '</span>';
     }
+    let ipaHtml = '';
+    if (word.pronunciation) {
+      ipaHtml = '<span class="ipa">' + escapeHtml(formatIpa(word.pronunciation)) + '</span>';
+    }
     let vietnameseHtml = escapeHtml(word.vietnamese);
     if (!word.vietnamese) {
       vietnameseHtml = '<span class="muted">(no Vietnamese yet – ✏️ to add)</span>';
@@ -2037,7 +2098,7 @@ function renderWordList() {
       <div class="word-row" data-id="${escapeHtml(word.id)}">
         ${thumbnail}
         <div class="word-main">
-          <div><strong>${escapeHtml(word.english)}</strong> <span class="pos">${escapeHtml(word.pos)}</span> ${topicTag}</div>
+          <div><strong>${escapeHtml(word.english)}</strong> ${ipaHtml} <span class="pos">${escapeHtml(word.pos)}</span> ${topicTag}</div>
           <div class="word-vi">${vietnameseHtml}</div>
           ${linksHtml}
         </div>
@@ -2371,6 +2432,16 @@ function bindEvents() {
   const bulkButton = byId('btnBulkAdd');
   if (bulkButton) {
     bulkButton.addEventListener('click', bulkAddLinks);
+  }
+  // IPA symbol buttons: insert the symbol where the cursor is
+  const ipaKeys = byId('ipaKeys');
+  if (ipaKeys) {
+    ipaKeys.addEventListener('click', event => {
+      const key = event.target.closest('button[data-ipa]');
+      if (key) {
+        insertAtCursor(byId('fPronunciation'), key.dataset.ipa);
+      }
+    });
   }
   byId('btnPlayFormAudio').addEventListener('click', playFormAudio);
   byId('btnRemoveAudio').addEventListener('click', () => {

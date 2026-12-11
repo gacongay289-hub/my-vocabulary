@@ -225,6 +225,7 @@ function wordToRow(word) {
     pos: word.pos,
     topic: word.topic,
     example: word.example,
+    pronunciation: word.pronunciation,
     synonyms: word.synonyms,
     antonyms: word.antonyms,
     image_path: word.imagePath,
@@ -249,6 +250,7 @@ function rowToWord(row) {
     pos: row.pos,
     topic: row.topic || '',
     example: row.example || '',
+    pronunciation: row.pronunciation || '',
     synonyms: row.synonyms || '',
     antonyms: row.antonyms || '',
     imagePath: row.image_path || '',
@@ -517,9 +519,9 @@ async function syncNow() {
       showToast('Please sign in again (Settings)');
     } else if (!navigator.onLine || error instanceof TypeError) {
       setSyncStatus('offline');            // fetch() throws a TypeError when there is no connection
-    } else if (/synonyms|antonyms/i.test(error.message)) {
-      // The app is new, but the database still has no synonyms / antonyms columns
-      setSyncStatus('error', 'Run the synonyms / antonyms SQL in Supabase (SQL Editor), then press Sync now');
+    } else if (/synonyms|antonyms|pronunciation/i.test(error.message)) {
+      // The app is new, but the database still has no synonyms / antonyms / pronunciation columns
+      setSyncStatus('error', 'Run the update SQL in Supabase (SQL Editor), then press Sync now');
     } else {
       setSyncStatus('error', error.message);
     }

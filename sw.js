@@ -5,7 +5,7 @@
    Your words are NOT stored here – they are in IndexedDB (and in Supabase).
    ========================================================================== */
 
-const CACHE_NAME = 'my-vocabulary-v4';
+const CACHE_NAME = 'my-vocabulary-v5';
 const APP_FILES = [
   './',
   './index.html',
