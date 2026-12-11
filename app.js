@@ -898,12 +898,30 @@ function renderBackupBanner() {
    }
    ========================================================================== */
 
-function pickMode() {
-  if (app.settings.studyMode !== 'mixed') {
-    return app.settings.studyMode;
+// The formats one word goes through in this session
+function pickModes() {
+  const setting = app.settings.studyMode;
+  if (setting === 'all3') {
+    return ALL_FORMATS.slice();
   }
-  const modes = ['en-vi', 'vi-en', 'listen-vi'];
-  return modes[Math.floor(Math.random() * modes.length)];
+  if (setting === 'mixed') {
+    return [ALL_FORMATS[Math.floor(Math.random() * ALL_FORMATS.length)]];
+  }
+  if (MODE_LABELS[setting]) {
+    return [setting];                                   // one fixed format
+  }
+  return ALL_FORMATS.slice();                           // unknown value (old backup): use the default
+}
+
+// Set the next review date ONCE per word, with its WORST format:
+// one mistake in any format = not learned yet -> it comes back tomorrow
+function scheduleWord(word, result) {
+  if (result.scheduled || result.qualities.length === 0) return false;
+  const worstQuality = Math.min.apply(null, result.qualities);
+  applySm2(word, worstQuality);
+  markChanged(word);
+  result.scheduled = true;
+  return true;
 }
 
 function startSession(isPractice) {
@@ -1141,6 +1159,15 @@ async function chooseOption(index) {
   if (!isCorrect) {
     const position = Math.min(REPEAT_GAP, session.queue.length);
     session.queue.splice(position, 0, { word: word, mode: mode, isRepeat: true });
+  }
+
+     // 3b. "All 3" -> the next format of this word comes after a few other cards
+  if (isFirstTry && !isLastStep) {
+    const nextStep = item.step + 1;
+    const position = Math.min(STEP_GAP, session.queue.length);
+    session.queue.splice(position, 0, {
+      word: word, modes: item.modes, step: nextStep, mode: item.modes[nextStep], isRepeat: false
+    });
   }
 
   // 4. Show the answer (audio is played here, still inside the tap)
