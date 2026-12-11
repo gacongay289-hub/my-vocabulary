@@ -93,6 +93,9 @@
   .btn.danger { color: var(--red); }
   .button-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   .hint { color: var(--muted); font-size: 0.88rem; font-weight: 400; margin: 6px 0 0; }
+  /* Sign-in error: stays visible until the next try (a toast disappears too fast) */
+  .sign-in-error { margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--red-soft); color: #b91c1c; font-size: 0.92rem; }
+  .sign-in-error-details { margin-top: 6px; font-size: 0.8rem; opacity: 0.85; word-break: break-word; }
   .center { text-align: center; }
   .banner {
     display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap;
@@ -118,6 +121,7 @@
   .mode-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
   .mode-list label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; font-weight: 500; cursor: pointer; }
   .mode-list label:has(input:checked) { border-color: var(--primary); background: var(--primary-soft); }
+  .mode-list label.mode-wide { grid-column: 1 / -1; }   /* "All 3" uses the whole row */
   .heatmap { display: grid; grid-template-rows: repeat(7, 13px); grid-auto-flow: column; grid-auto-columns: 13px; gap: 3px; overflow-x: auto; padding-bottom: 4px; }
   .cell { border-radius: 3px; background: #e5e7eb; }
   .cell.level-1 { background: #c7d2fe; }
@@ -166,6 +170,14 @@
   .answer-english { font-size: 1.25rem; font-weight: 700; }
   .answer-vietnamese { white-space: pre-line; }
   .answer-example { margin-top: 6px; font-style: italic; color: #374151; }
+  /* Synonyms (≈) and antonyms (≠) */
+  .card-question { font-size: 0.95rem; font-weight: 500; color: var(--muted); margin-top: 8px; }
+  .answer-pair { font-size: 1.1rem; font-weight: 700; color: var(--primary); margin-bottom: 6px; }
+  .answer-links, .word-links { font-size: 0.88rem; color: #374151; margin-top: 4px; }
+  .muted { color: var(--muted); }
+  .form-note { margin: -4px 0 14px; }
+  .bulk-example { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 10px; padding: 8px 12px; font-size: 0.85rem; white-space: pre-wrap; margin: 8px 0 10px; }
+  #bulkPanel textarea { width: 100%; margin-bottom: 10px; }
   .summary { text-align: center; padding: 32px 20px; }
   .summary-emoji { font-size: 3rem; }
 
@@ -273,10 +285,12 @@
     <div class="panel">
       <h3>Question format</h3>
       <div class="mode-list">
+        <label class="mode-wide"><input type="radio" name="studyMode" value="all"> 🔄 All formats – EN → VI, 🎧 Listen, ≈ Synonym, ≠ Antonym, VI → EN</label>
         <label><input type="radio" name="studyMode" value="en-vi"> English → Vietnamese</label>
         <label><input type="radio" name="studyMode" value="vi-en"> Vietnamese → English</label>
         <label><input type="radio" name="studyMode" value="listen-vi"> 🎧 Listen → Vietnamese</label>
-        <label><input type="radio" name="studyMode" value="mixed"> 🔀 Mixed (random)</label>
+        <label><input type="radio" name="studyMode" value="synant"> ≈ ≠ Synonyms &amp; antonyms only</label>
+        <label class="mode-wide"><input type="radio" name="studyMode" value="mixed"> 🔀 Mixed (random)</label>
       </div>
       <label>Topic
         <select id="studyTopic"></select>
@@ -344,13 +358,24 @@
         </label>
       </div>
 
-      <label>Vietnamese meaning *
-        <textarea id="fVietnamese" rows="2" required placeholder="Nghĩa tiếng Việt"></textarea>
+      <label>Vietnamese meaning
+        <textarea id="fVietnamese" rows="2" placeholder="Nghĩa tiếng Việt"></textarea>
       </label>
 
       <label>Example sentence (optional)
         <textarea id="fExample" rows="2" placeholder="e.g. We need a more sustainable way to produce energy."></textarea>
       </label>
+
+      <div class="row-2">
+        <label>≈ Synonyms (optional)
+          <input type="text" id="fSynonyms" placeholder="e.g. cut down on, decrease" autocapitalize="none">
+        </label>
+        <label>≠ Antonyms (optional)
+          <input type="text" id="fAntonyms" placeholder="e.g. increase" autocapitalize="none">
+        </label>
+      </div>
+      <p class="hint form-note">Separate with commas. Links work both ways: if “reduce” lists “decrease”, then “decrease” also gets “reduce”.
+        A word needs Vietnamese for EN ↔ VI and 🎧 cards; with only synonyms / antonyms it gets ≈ / ≠ cards.</p>
 
       <div class="media-box">
         <div class="media-title">🖼 Image (optional)</div>
@@ -378,6 +403,22 @@
         <button type="button" class="btn hidden" id="btnCancelEdit">Cancel</button>
       </div>
     </form>
+
+    <!-- Add many synonyms / antonyms at once (e.g. your synonym table after a Reading lesson) -->
+    <div class="panel" id="bulkPanel">
+      <h3>📋 Add many synonyms / antonyms at once</h3>
+      <p class="hint">One line per word: <b>word = synonyms != antonyms</b>. Vietnamese is optional, after a colon.
+        A word you already have is updated; a new word is added.</p>
+      <pre class="bulk-example">reduce = cut down on, decrease != increase
+harmful : có hại = damaging, detrimental != beneficial
+a large number of = many, numerous</pre>
+      <textarea id="bulkText" rows="6" placeholder="reduce = cut down on, decrease != increase"></textarea>
+      <label>Topic for new words (optional)
+        <input type="text" id="bulkTopic" list="topicSuggestions" placeholder="e.g. Environment">
+      </label>
+      <button type="button" class="btn primary" id="btnBulkAdd">➕ Add / update</button>
+      <p class="hint" id="bulkResult"></p>
+    </div>
     <datalist id="topicSuggestions"></datalist>
   </section>
 
@@ -411,6 +452,7 @@
           <input type="password" id="signInPassword" autocomplete="current-password">
         </label>
         <button type="submit" class="btn primary" id="btnSignIn">Sign in</button>
+        <div class="sign-in-error hidden" id="signInError" role="alert"></div>
         <p class="hint">Use the user you created in Supabase (Authentication → Users).</p>
       </form>
       <div class="hidden" id="signedInBox">

@@ -225,6 +225,8 @@ function wordToRow(word) {
     pos: word.pos,
     topic: word.topic,
     example: word.example,
+    synonyms: word.synonyms,
+    antonyms: word.antonyms,
     image_path: word.imagePath,
     audio_path: word.audioPath,
     created_at: word.createdAt,
@@ -247,6 +249,8 @@ function rowToWord(row) {
     pos: row.pos,
     topic: row.topic || '',
     example: row.example || '',
+    synonyms: row.synonyms || '',
+    antonyms: row.antonyms || '',
     imagePath: row.image_path || '',
     audioPath: row.audio_path || '',
     createdAt: Number(row.created_at),
@@ -513,6 +517,9 @@ async function syncNow() {
       showToast('Please sign in again (Settings)');
     } else if (!navigator.onLine || error instanceof TypeError) {
       setSyncStatus('offline');            // fetch() throws a TypeError when there is no connection
+    } else if (/synonyms|antonyms/i.test(error.message)) {
+      // The app is new, but the database still has no synonyms / antonyms columns
+      setSyncStatus('error', 'Run the synonyms / antonyms SQL in Supabase (SQL Editor), then press Sync now');
     } else {
       setSyncStatus('error', error.message);
     }
@@ -691,14 +698,77 @@ function renderCloudBanner() {
 
 /* ---------- Buttons and events ---------- */
 
+// Turn a sign-in error into: what went wrong + what to do
+function explainSignInError(error) {
+  const message = String(error.message || '');
+  const code = String(error.code || '');
+
+  // fetch() could not reach the server at all: no internet, wrong URL, or a blocked network
+  if (error instanceof TypeError) {
+    return 'Cannot reach Supabase. Check your internet and SUPABASE_URL in config.js. '
+         + 'On a company network, *.supabase.co may be blocked – try your phone on 4G.';
+  }
+  // The user exists but was created without "Auto Confirm User"
+  if (code === 'email_not_confirmed' || /email not confirmed/i.test(message)) {
+    return 'This user is not confirmed. In Supabase: Authentication → Users → delete this user, '
+         + 'then Add user → Create new user again and tick "Auto Confirm User".';
+  }
+  // Wrong password, or the email is not a user of THIS project
+  if (code === 'invalid_credentials' || /invalid login credentials/i.test(message)) {
+    return 'Wrong email or password, or this email is not in Supabase → Authentication → Users. '
+         + 'Note: your Supabase dashboard login is NOT an app user.';
+  }
+  // The key in config.js is wrong (or it is the secret key, which browsers may not use)
+  if (error.status === 401 || /api key/i.test(message)) {
+    return 'Supabase does not accept the key in config.js. Copy the publishable key (sb_publishable_…) again. '
+         + 'Never use the secret key.';
+  }
+  // The URL in config.js points to the wrong place
+  if (error.status === 404) {
+    return 'SUPABASE_URL in config.js looks wrong. It must look like https://xxxx.supabase.co (nothing after ".co").';
+  }
+  if (error.status === 429) {
+    return 'Too many tries. Wait a few minutes, then try again.';
+  }
+  return message;
+}
+
+// Show (or hide, with no text) the red box under the Sign in button
+function showSignInError(text, details) {
+  const box = byId('signInError');
+  // Old index.html still cached (no red box in it yet): use a toast instead of crashing
+  if (!box) {
+    if (text) {
+      showToast('⚠ ' + text + (details ? ' (' + details + ')' : ''));
+    }
+    return;
+  }
+  box.textContent = '';                     // built with textContent: server text is never run as HTML
+  if (!text) {
+    box.classList.add('hidden');
+    return;
+  }
+  const main = document.createElement('div');
+  main.textContent = '⚠ ' + text;
+  box.appendChild(main);
+  if (details) {
+    const small = document.createElement('div');
+    small.className = 'sign-in-error-details';
+    small.textContent = 'Details: ' + details;
+    box.appendChild(small);
+  }
+  box.classList.remove('hidden');
+}
+
 async function handleSignIn(event) {
   event.preventDefault();
   const email = byId('signInEmail').value.trim();
   const password = byId('signInPassword').value;
   if (!email || !password) {
-    showToast('Enter your email and password');
+    showSignInError('Enter your email and password.');
     return;
   }
+  showSignInError('');                      // hide the error of the last try
   const button = byId('btnSignIn');
   button.disabled = true;
   button.textContent = 'Signing in…';
@@ -710,8 +780,13 @@ async function handleSignIn(event) {
     renderCloudBanner();
     syncNow();                             // runs in the background; the badge shows the progress
   } catch (error) {
-    const reason = (error instanceof TypeError) ? 'no connection to Supabase' : error.message;
-    showToast('Sign in failed: ' + reason);
+    console.error('Sign in failed:', error);
+    // Technical details from Supabase, e.g. "400 invalid_credentials – Invalid login credentials"
+    let details = error.message;
+    if (error.status) {
+      details = error.status + (error.code ? ' ' + error.code : '') + ' – ' + error.message;
+    }
+    showSignInError(explainSignInError(error), details);
   } finally {
     button.disabled = false;
     button.textContent = 'Sign in';

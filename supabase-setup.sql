@@ -33,6 +33,11 @@ create table if not exists public.vocab_words (
 create index if not exists vocab_words_sync_idx
   on public.vocab_words (user_id, server_updated_at);
 
+-- Synonyms / antonyms (added later): lists separated by commas, e.g. 'cut down on, decrease'.
+-- "add column if not exists" also updates a database made with an older version of this file.
+alter table public.vocab_words add column if not exists synonyms text not null default '';
+alter table public.vocab_words add column if not exists antonyms text not null default '';
+
 -- ---------------------------------------------------------------------
 -- 2. HISTORY – cards studied per day, one row per device
 --    (the day total = the sum of all devices, so two devices never overwrite each other)
@@ -116,3 +121,8 @@ create policy "Own media only" on storage.objects
   for all to authenticated
   using (bucket_id = 'vocab-media' and (storage.foldername(name))[1] = (select auth.uid()::text))
   with check (bucket_id = 'vocab-media' and (storage.foldername(name))[1] = (select auth.uid()::text));
+
+-- ---------------------------------------------------------------------
+-- 6. Tell the API about new columns right away
+-- ---------------------------------------------------------------------
+notify pgrst, 'reload schema';

@@ -29,11 +29,19 @@ const TOPIC_SUGGESTIONS = [
 const MODE_LABELS = {
   'en-vi': 'EN → VI',
   'vi-en': 'VI → EN',
-  'listen-vi': '🎧 Listening'
+  'listen-vi': '🎧 Listening',
+  'syn': '≈ Synonym',
+  'ant': '≠ Antonym'
 };
 
+// "All formats": the order one word goes through in a session (easy to hard).
+// ≈ / ≠ only for words that have synonyms / antonyms,
+// EN → VI, 🎧 and VI → EN only for words that have a Vietnamese meaning.
+const FORMAT_ORDER = ['en-vi', 'listen-vi', 'syn', 'ant', 'vi-en'];
+const VIETNAMESE_FORMATS = ['en-vi', 'listen-vi', 'vi-en'];
+
 const DEFAULT_SETTINGS = {
-  studyMode: 'en-vi',     // 'en-vi' | 'vi-en' | 'listen-vi' | 'mixed'
+  studyMode: 'all',       // 'all' | 'synant' | 'en-vi' | 'vi-en' | 'listen-vi' | 'mixed'
   studyTopic: '',         // '' = all topics
   newPerDay: 10,          // max NEW words per day (all devices together)
   autoPlay: 'auto',       // 'auto' | 'question' | 'answer' | 'off'
@@ -48,6 +56,7 @@ const PRACTICE_SIZE = 10;            // words in one practice session
 const FAST_ANSWER_SECONDS = 5;       // correct within 5 s  -> "easy"
 const SLOW_ANSWER_SECONDS = 12;      // correct after 12 s  -> "hard"
 const REPEAT_GAP = 3;                // a wrong word comes back after 3 other cards
+const STEP_GAP = 5;                  // "All formats": the next format of a word comes after 5 other cards
 const BACKUP_REMINDER_DAYS = 7;      // remind to export after 7 days
 const BACKUP_REMINDER_MIN_WORDS = 10;
 const IMAGE_MAX_SIZE = 600;          // px – images are shrunk to keep the database small
@@ -119,6 +128,48 @@ function escapeHtml(text) {
 // Compare text without caring about upper/lower case and extra spaces
 function normalizeText(text) {
   return String(text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+// "cut down on, decrease ,  lower" -> ['cut down on', 'decrease', 'lower']
+// (split by comma or semicolon, no empty items, no duplicates)
+function splitList(text) {
+  const items = [];
+  const seenKeys = new Set();
+  String(text || '').split(/[,;\n]/).forEach(part => {
+    const item = part.trim().replace(/\s+/g, ' ');
+    const key = normalizeText(item);
+    if (item && !seenKeys.has(key)) {
+      seenKeys.add(key);
+      items.push(item);
+    }
+  });
+  return items;
+}
+
+// ['cut down on', 'decrease'] -> "cut down on, decrease" (how lists are saved)
+function joinList(items) {
+  return items.join(', ');
+}
+
+function cleanList(text) {
+  return joinList(splitList(text));
+}
+
+function randomItem(items) {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
+// Read / fill a form field that may be missing in an older cached index.html
+function fieldValue(id) {
+  const element = byId(id);
+  return element ? element.value : '';
+}
+
+function setFieldValue(id, value) {
+  const element = byId(id);
+  if (element) {
+    element.value = value;
+  }
 }
 
 // Fisher–Yates shuffle (changes the array and returns it)
@@ -312,6 +363,8 @@ function normalizeWordRecord(raw) {
     pos: raw.pos || 'other',
     topic: String(raw.topic || '').trim(),
     example: String(raw.example || '').trim(),
+    synonyms: cleanList(raw.synonyms),            // "cut down on, decrease"
+    antonyms: cleanList(raw.antonyms),            // "increase"
     image: raw.image || null,
     imagePath: String(raw.imagePath || ''),
     audio: raw.audio || null,
@@ -331,6 +384,14 @@ function normalizeWordRecord(raw) {
 
 function isNewWord(word) {
   return !word.lastReview;
+}
+
+// Settings saved by older versions: "All 3" is now "All formats"
+function upgradeSettings(settings) {
+  if (settings.studyMode === 'all3') {
+    settings.studyMode = 'all';
+  }
+  return settings;
 }
 
 // Call after every change of a word or history row: newer time + "needs upload"
@@ -706,10 +767,13 @@ function showImageBlob(imgId, blob) {
    ========================================================================== */
 
 function showView(viewName) {
-  // Leaving a study session: progress is already saved after every answer
+  // Leaving a study session: answers are already saved after every card.
+  // "All 3" words you left halfway get their review date from the formats you did answer.
   if (app.session && viewName !== 'study') {
+    const leftSession = app.session;
     app.session = null;
     stopAudio();
+    saveUnfinishedWords(leftSession);
   }
   document.querySelectorAll('.view').forEach(view => {
     view.classList.toggle('active', view.id === 'view-' + viewName);
@@ -740,6 +804,72 @@ function refreshCurrentView() {
 }
 
 /* ==========================================================================
+   10b. SYNONYMS & ANTONYMS – linked both ways
+   If "reduce" lists "decrease" as a synonym, "decrease" (a word in your list or
+   just a phrase) is also a synonym of "reduce", and the other way round.
+   links.synonyms / links.antonyms: normalized text -> Map(normalized text -> text as typed)
+   ========================================================================== */
+
+function buildLinkIndex(words) {
+  const links = { synonyms: new Map(), antonyms: new Map() };
+  words.forEach(word => {
+    splitList(word.synonyms).forEach(other => addLink(links.synonyms, word.english, other));
+    splitList(word.antonyms).forEach(other => addLink(links.antonyms, word.english, other));
+  });
+  return links;
+}
+
+function addLink(linkMap, textA, textB) {
+  const keyA = normalizeText(textA);
+  const keyB = normalizeText(textB);
+  if (!keyA || !keyB || keyA === keyB) return;
+  if (!linkMap.has(keyA)) linkMap.set(keyA, new Map());
+  if (!linkMap.has(keyB)) linkMap.set(keyB, new Map());
+  linkMap.get(keyA).set(keyB, textB.trim());
+  linkMap.get(keyB).set(keyA, textA.trim());
+}
+
+// e.g. linkedTexts(links.synonyms, 'reduce') -> ['cut down on', 'decrease']
+function linkedTexts(linkMap, text) {
+  const found = linkMap.get(normalizeText(text));
+  return found ? Array.from(found.values()) : [];
+}
+
+// Same, as normalized keys (to compare texts)
+function linkedKeys(linkMap, text) {
+  const found = linkMap.get(normalizeText(text));
+  return found ? Array.from(found.keys()) : [];
+}
+
+// Formats this word CAN have, from what you filled in
+function availableFormats(word, links) {
+  const hasVietnamese = word.vietnamese !== '';
+  const hasSynonyms = linkedTexts(links.synonyms, word.english).length > 0;
+  const hasAntonyms = linkedTexts(links.antonyms, word.english).length > 0;
+  return FORMAT_ORDER.filter(format => {
+    if (format === 'syn') return hasSynonyms;
+    if (format === 'ant') return hasAntonyms;
+    return hasVietnamese;                               // EN → VI, 🎧, VI → EN
+  });
+}
+
+// The formats one word goes through in this session (empty = the word is skipped)
+function pickModes(word, links) {
+  const available = availableFormats(word, links);
+  const setting = app.settings.studyMode;
+  if (setting === 'synant') {
+    return available.filter(format => format === 'syn' || format === 'ant');
+  }
+  if (setting === 'mixed') {
+    return available.length > 0 ? [randomItem(available)] : [];
+  }
+  if (VIETNAMESE_FORMATS.includes(setting)) {
+    return available.includes(setting) ? [setting] : [];     // one fixed format
+  }
+  return available;                                         // 'all' (or an unknown value): every format
+}
+
+/* ==========================================================================
    11. LEARN DASHBOARD
    ========================================================================== */
 
@@ -747,14 +877,18 @@ function matchesTopic(word, topicKey) {
   return !topicKey || normalizeText(word.topic) === topicKey;
 }
 
-function getDueWords(topicKey) {
+// links: optional, pass it when you already built it (faster)
+function getDueWords(topicKey, links) {
+  const linkIndex = links || buildLinkIndex(app.words);
   const today = todayString();
-  return app.words.filter(word => !isNewWord(word) && word.due <= today && matchesTopic(word, topicKey));
+  return app.words.filter(word => !isNewWord(word) && word.due <= today && matchesTopic(word, topicKey)
+                                  && pickModes(word, linkIndex).length > 0);
 }
 
-function getNewWords(topicKey) {
+function getNewWords(topicKey, links) {
+  const linkIndex = links || buildLinkIndex(app.words);
   return app.words
-    .filter(word => isNewWord(word) && matchesTopic(word, topicKey))
+    .filter(word => isNewWord(word) && matchesTopic(word, topicKey) && pickModes(word, linkIndex).length > 0)
     .sort((a, b) => a.createdAt - b.createdAt);           // oldest added first
 }
 
@@ -800,9 +934,17 @@ function renderDashboard() {
   });
 
   // Numbers
-  const dueCount = getDueWords(topicKey).length;
-  const waitingNewCount = getNewWords(topicKey).length;
-  const newCount = Math.min(waitingNewCount, newWordsLeftToday());
+  const links = buildLinkIndex(app.words);
+  const dueWords = getDueWords(topicKey, links);
+  const waitingNewWords = getNewWords(topicKey, links);
+  const todayNewWords = waitingNewWords.slice(0, newWordsLeftToday());
+  const dueCount = dueWords.length;
+  const waitingNewCount = waitingNewWords.length;
+  const newCount = todayNewWords.length;
+  let cardCount = 0;                                      // one card per word per format
+  dueWords.concat(todayNewWords).forEach(word => {
+    cardCount = cardCount + pickModes(word, links).length;
+  });
   byId('statDue').textContent = dueCount;
   byId('statNew').textContent = newCount;
   byId('statTotal').textContent = app.words.length;
@@ -811,19 +953,26 @@ function renderDashboard() {
 
   // Start buttons
   const enoughWords = app.words.length >= OPTION_COUNT;
-  const cardCount = dueCount + newCount;
+  const wordCount = dueCount + newCount;
   const startButton = byId('btnStart');
-  startButton.disabled = !enoughWords || cardCount === 0;
-  startButton.textContent = cardCount > 0 ? '▶ Start learning (' + cardCount + ')' : '✓ Done for today';
+  startButton.disabled = !enoughWords || wordCount === 0;
+  startButton.textContent = wordCount > 0 ? '▶ Start learning (' + wordCount + ')' : '✓ Done for today';
   byId('btnPractice').disabled = !enoughWords;
 
   let hint;
   if (!enoughWords) {
     hint = 'Add at least ' + OPTION_COUNT + ' words to start (you have ' + app.words.length + ').';
-  } else if (cardCount === 0) {
+  } else if (wordCount === 0) {
     hint = '🎉 Nothing due. Come back tomorrow, or practice (practice does not change review dates).';
   } else {
-    hint = dueCount + ' review(s) + ' + newCount + ' new word(s).';
+    hint = dueCount + ' review(s) + ' + newCount + ' new word(s)';
+    if (app.settings.studyMode === 'all') {
+      hint += ' = ' + cardCount + ' cards (each word in all its formats: EN → VI, 🎧, ≈, ≠, VI → EN).';
+    } else if (app.settings.studyMode === 'synant') {
+      hint += ' with synonyms / antonyms = ' + cardCount + ' cards (≈ and ≠ only).';
+    } else {
+      hint += '.';
+    }
   }
   if (waitingNewCount > newCount) {
     hint += ' ' + (waitingNewCount - newCount) + ' more new word(s) are waiting (limit: '
@@ -890,27 +1039,44 @@ function renderBackupBanner() {
 /* ==========================================================================
    12. STUDY SESSION – flashcard + 4 answer cards
    session = {
-     queue: [ { word, mode, isRepeat } ],   cards still to show
-     total: words in this session,
-     answered / correct: first-try results,
+     queue: [ card ],   cards still to show
+        card = { word, modes, step, mode, isRepeat, prompt, answer }
+        modes : the formats this word goes through, e.g. ['en-vi'] or all of them
+        step  : which of them this card is (0, 1, 2 …), mode = modes[step]
+        prompt: ≈ card – the synonym shown ("cut down on"), the answer is the word
+        answer: ≠ card – the antonym to find ("increase")
+     total: cards in this session (words × formats),
+     wordCount: words in this session,
+     answered / correct: first-try results (one per card),
+     results: Map word id -> { word, qualities: [one per format], scheduled },
+     links: synonym / antonym index (see 10b),
      isPractice: true = practice (review dates are not changed),
      current: { item, options, startTime, answered, wasNew }
    }
+   The review date of a word changes ONCE, after its last format.
    ========================================================================== */
 
-// The formats one word goes through in this session
-function pickModes() {
-  const setting = app.settings.studyMode;
-  if (setting === 'all3') {
-    return ALL_FORMATS.slice();
+// One card = one word in one format. A ≈ / ≠ card picks which synonym / antonym it uses
+// when it is made, so the repeat after a mistake asks the same one again.
+function makeCard(word, modes, step, links) {
+  const mode = modes[step];
+  const card = { word: word, modes: modes, step: step, mode: mode, isRepeat: false, prompt: '', answer: '' };
+  if (mode === 'syn') {
+    card.prompt = randomItem(linkedTexts(links.synonyms, word.english));   // shown; answer = the word
   }
-  if (setting === 'mixed') {
-    return [ALL_FORMATS[Math.floor(Math.random() * ALL_FORMATS.length)]];
+  if (mode === 'ant') {
+    card.answer = randomItem(linkedTexts(links.antonyms, word.english));   // to find
   }
-  if (MODE_LABELS[setting]) {
-    return [setting];                                   // one fixed format
+  return card;
+}
+
+function getWordResult(session, word) {
+  let result = session.results.get(word.id);
+  if (!result) {
+    result = { word: word, qualities: [], scheduled: false };
+    session.results.set(word.id, result);
   }
-  return ALL_FORMATS.slice();                           // unknown value (old backup): use the default
+  return result;
 }
 
 // Set the next review date ONCE per word, with its WORST format:
@@ -924,31 +1090,61 @@ function scheduleWord(word, result) {
   return true;
 }
 
+// You left a session early: words that did only some of their formats
+// get their review date from the formats you answered
+async function saveUnfinishedWords(session) {
+  if (session.isPractice) return;
+  const changedWords = [];
+  session.results.forEach(result => {
+    if (scheduleWord(result.word, result)) {
+      changedWords.push(result.word);
+    }
+  });
+  if (changedWords.length === 0) return;
+  try {
+    await vocabDb.saveManyWords(changedWords);
+    scheduleSync();
+  } catch (error) {
+    showToast('Could not save progress: ' + error.message);
+  }
+}
+
 function startSession(isPractice) {
   if (app.words.length < OPTION_COUNT) {
     showToast('Add at least ' + OPTION_COUNT + ' words first');
     return;
   }
   const topicKey = app.settings.studyTopic;
+  const links = buildLinkIndex(app.words);
   let words;
   if (isPractice) {
-    const pool = app.words.filter(word => matchesTopic(word, topicKey));
+    const pool = app.words.filter(word => matchesTopic(word, topicKey) && pickModes(word, links).length > 0);
     words = shuffle(pool.slice()).slice(0, PRACTICE_SIZE);
   } else {
-    const dueWords = getDueWords(topicKey);
-    const newWords = getNewWords(topicKey).slice(0, newWordsLeftToday());
+    const dueWords = getDueWords(topicKey, links);
+    const newWords = getNewWords(topicKey, links).slice(0, newWordsLeftToday());
     words = shuffle(dueWords.concat(newWords));
   }
   if (words.length === 0) {
-    showToast('Nothing to study for this topic');
+    showToast('Nothing to study for this topic and format');
     return;
   }
 
+  // First card of every word; the next formats are added while you study (see chooseOption)
+  const queue = words.map(word => makeCard(word, pickModes(word, links), 0, links));
+  let total = 0;
+  queue.forEach(item => {
+    total = total + item.modes.length;
+  });
+
   app.session = {
-    queue: words.map(word => ({ word: word, mode: pickMode(), isRepeat: false })),
-    total: words.length,
+    queue: queue,
+    total: total,
+    wordCount: words.length,
     answered: 0,
     correct: 0,
+    results: new Map(),
+    links: links,
     isPractice: isPractice,
     current: null
   };
@@ -956,29 +1152,105 @@ function startSession(isPractice) {
   showNextCard();
 }
 
-// Build the answer cards: 1 correct + 3 wrong.
+// Build the answer cards: 1 correct + up to 3 wrong.
+// A wrong answer is never a synonym of the right one (that would be a 2nd correct answer).
 // Wrong answers with the same part of speech are chosen first (harder to guess).
-function buildOptions(word, mode) {
+function buildOptions(word, mode, card) {
+  const links = (app.session && app.session.links) || buildLinkIndex(app.words);
+  if (mode === 'syn') return buildSynonymOptions(word, card, links);
+  if (mode === 'ant') return buildAntonymOptions(word, card, links);
+
   const answerField = (mode === 'vi-en') ? 'english' : 'vietnamese';
   const questionField = (mode === 'vi-en') ? 'vietnamese' : 'english';
   const questionText = normalizeText(word[questionField]);
-  const options = [{ text: word[answerField], isCorrect: true, word: word }];
-  const usedTexts = new Set([normalizeText(word[answerField])]);
+  const options = [{ text: word[answerField], isCorrect: true, word: word, kind: 'answer' }];
+  const synonymKeys = new Set(linkedKeys(links.synonyms, word.english));
 
-  // Skip words with the same question text: "reduce" and "decrease" are both "giảm",
-  // so in VI → EN both would be correct answers
+  // Skip: words with the same question text ("reduce" and "decrease" are both "giảm"),
+  // synonyms of this word, and words without a Vietnamese meaning when the answer is Vietnamese
   const otherWords = app.words.filter(other =>
-    other.id !== word.id && normalizeText(other[questionField]) !== questionText);
-  const samePos = shuffle(otherWords.filter(other => other.pos === word.pos));
-  const differentPos = shuffle(otherWords.filter(other => other.pos !== word.pos));
-  const candidates = samePos.concat(differentPos);
+    other.id !== word.id
+    && normalizeText(other[questionField]) !== questionText
+    && !synonymKeys.has(normalizeText(other.english))
+    && normalizeText(other[answerField]) !== '');
+  const candidates = sortByPos(otherWords, word.pos).map(other =>
+    ({ text: other[answerField], word: other, kind: 'word' }));
+  return fillOptions(options, candidates, new Set());
+}
 
+// ≈ card: the synonym is shown ("cut down on") – find the word it means (reduce)
+function buildSynonymOptions(word, card, links) {
+  const options = [{ text: word.english, isCorrect: true, word: word, kind: 'answer' }];
+
+  // Texts that would ALSO be right: the shown phrase itself, every synonym of the word,
+  // and synonyms of those synonyms
+  const blocked = new Set([normalizeText(card.prompt), normalizeText(word.english)]);
+  linkedKeys(links.synonyms, card.prompt).forEach(key => blocked.add(key));
+  linkedKeys(links.synonyms, word.english).forEach(key => {
+    blocked.add(key);
+    linkedKeys(links.synonyms, key).forEach(secondKey => blocked.add(secondKey));
+  });
+
+  // 1 tricky wrong answer: an OPPOSITE of the word (reduce ≠ increase)
+  const candidates = [];
+  const antonyms = shuffle(linkedTexts(links.antonyms, word.english));
+  if (antonyms.length > 0) {
+    candidates.push({ text: antonyms[0], word: null, kind: 'antonym' });
+  }
+  // then other words – not ones with the same Vietnamese meaning
+  const vietnameseKey = normalizeText(word.vietnamese);
+  const otherWords = app.words.filter(other =>
+    other.id !== word.id && !(vietnameseKey && normalizeText(other.vietnamese) === vietnameseKey));
+  sortByPos(otherWords, word.pos).forEach(other => {
+    candidates.push({ text: other.english, word: other, kind: 'word' });
+  });
+  return fillOptions(options, candidates, blocked);
+}
+
+// ≠ card: the word is shown (reduce) – find its OPPOSITE (increase)
+function buildAntonymOptions(word, card, links) {
+  const options = [{ text: card.answer, isCorrect: true, word: null, kind: 'answer' }];
+
+  // Texts that would ALSO be right: every opposite of the word, synonyms of those opposites,
+  // and opposites of the word's synonyms
+  const blocked = new Set([normalizeText(card.answer), normalizeText(word.english)]);
+  linkedKeys(links.antonyms, word.english).forEach(key => {
+    blocked.add(key);
+    linkedKeys(links.synonyms, key).forEach(synonymKey => blocked.add(synonymKey));
+  });
+  linkedKeys(links.synonyms, word.english).forEach(synonymKey => {
+    linkedKeys(links.antonyms, synonymKey).forEach(key => blocked.add(key));
+  });
+
+  // Up to 2 tricky wrong answers: words with the SAME meaning (reduce ≈ decrease)
+  const candidates = [];
+  shuffle(linkedTexts(links.synonyms, word.english)).slice(0, 2).forEach(text => {
+    candidates.push({ text: text, word: null, kind: 'synonym' });
+  });
+  // then other words
+  const otherWords = app.words.filter(other => other.id !== word.id);
+  sortByPos(otherWords, word.pos).forEach(other => {
+    candidates.push({ text: other.english, word: other, kind: 'word' });
+  });
+  return fillOptions(options, candidates, blocked);
+}
+
+// Same part of speech first (harder to guess), each group shuffled
+function sortByPos(words, pos) {
+  const samePos = shuffle(words.filter(other => other.pos === pos));
+  const differentPos = shuffle(words.filter(other => other.pos !== pos));
+  return samePos.concat(differentPos);
+}
+
+// Add wrong answers until there are 4 cards: no empty text, no text twice, nothing blocked
+function fillOptions(options, candidates, blocked) {
+  const usedKeys = new Set(options.map(option => normalizeText(option.text)));
   for (const candidate of candidates) {
     if (options.length >= OPTION_COUNT) break;
-    const key = normalizeText(candidate[answerField]);
-    if (usedTexts.has(key)) continue;                    // skip the same meaning twice
-    usedTexts.add(key);
-    options.push({ text: candidate[answerField], isCorrect: false, word: candidate });
+    const key = normalizeText(candidate.text);
+    if (!key || usedKeys.has(key) || blocked.has(key)) continue;
+    usedKeys.add(key);
+    options.push({ text: candidate.text, isCorrect: false, word: candidate.word, kind: candidate.kind });
   }
   return shuffle(options);
 }
@@ -987,6 +1259,15 @@ function buildOptions(word, mode) {
 // (unless you chose "Always when the card appears" in Settings).
 function canHearBeforeAnswer(mode) {
   return mode !== 'vi-en' || app.settings.autoPlay === 'question';
+}
+
+// 🔊 reads the big text on the card: the synonym on a ≈ card, otherwise the word
+function playCardAudio(card) {
+  if (card.mode === 'syn') {
+    speakText(card.prompt);
+  } else {
+    playWordAudio(card.word);
+  }
 }
 
 // moment = 'question' (card appears) or 'answer' (after you choose)
@@ -1012,7 +1293,7 @@ function showNextCard() {
   const item = session.queue.shift();
   session.current = {
     item: item,
-    options: buildOptions(item.word, item.mode),
+    options: buildOptions(item.word, item.mode, item),
     startTime: Date.now(),
     answered: false,
     wasNew: isNewWord(item.word)
@@ -1032,7 +1313,7 @@ function showNextCard() {
   window.scrollTo(0, 0);                  // phone: start each card at the top
 
   if (shouldPlayAudio('question', item.mode)) {
-    playWordAudio(item.word);
+    playCardAudio(item);
   } else {
     stopAudio();
   }
@@ -1058,8 +1339,12 @@ function renderCardFace() {
   const mode = current.item.mode;
   const revealed = current.answered;
 
-  // Tags at the top of the card
-  let tags = '<span class="tag">' + MODE_LABELS[mode] + '</span>';
+  // Tags at the top of the card ("EN → VI · 1/5" in "All formats")
+  let formatText = MODE_LABELS[mode];
+  if (current.item.modes.length > 1) {
+    formatText += ' · ' + (current.item.step + 1) + '/' + current.item.modes.length;
+  }
+  let tags = '<span class="tag">' + formatText + '</span>';
   if (current.item.isRepeat) {
     tags += '<span class="tag again">Again</span>';
   } else if (current.wasNew && !app.session.isPractice) {
@@ -1073,8 +1358,10 @@ function renderCardFace() {
   }
   byId('cardTags').innerHTML = tags;
 
-  // Image: a hint on the question, or only after answering (Settings)
-  const showImage = Boolean(word.image) && (revealed || app.settings.imageWhen === 'question');
+  // Image: a hint on the question, or only after answering (Settings).
+  // On a ≈ card the image would show the answer, so it waits until you answer.
+  const imageOnQuestion = app.settings.imageWhen === 'question' && mode !== 'syn';
+  const showImage = Boolean(word.image) && (revealed || imageOnQuestion);
   showImageBlob('cardImage', showImage ? word.image : null);
 
   // Main text of the card
@@ -1086,12 +1373,25 @@ function renderCardFace() {
   } else if (mode === 'listen-vi' && !revealed) {
     prompt.textContent = '🎧 Listen and choose the meaning';
     prompt.classList.add('listen');
+  } else if (mode === 'syn') {
+    setPromptText(prompt, current.item.prompt, 'Which word has the SAME meaning?');
+  } else if (mode === 'ant') {
+    setPromptText(prompt, word.english, 'Which word means the OPPOSITE?');
   } else {
     prompt.textContent = word.english;          // EN → VI, or Listening after answering
   }
 
   // 🔊 button
   byId('btnReplay').classList.toggle('hidden', !revealed && !canHearBeforeAnswer(mode));
+}
+
+// Big text + a small question line under it (built with textContent: never run as HTML)
+function setPromptText(prompt, text, question) {
+  prompt.textContent = text;
+  const line = document.createElement('div');
+  line.className = 'card-question';
+  line.textContent = question;
+  prompt.appendChild(line);
 }
 
 function renderOptions() {
@@ -1139,54 +1439,61 @@ async function chooseOption(index) {
     }
   });
 
-  // 2. Update the review schedule – only the FIRST try of a word in a session counts
+  // 2. Score – only the FIRST try of each card counts (not the repeat after a mistake)
+  const item = current.item;
+  const isLastStep = (item.step === item.modes.length - 1);
   let scheduleText = '';
+  let scheduledNow = false;
   if (isFirstTry) {
     session.answered = session.answered + 1;
     if (isCorrect) {
       session.correct = session.correct + 1;
     }
+    const result = getWordResult(session, word);
+    result.qualities.push(answerQuality(isCorrect, secondsTaken));
+
     if (session.isPractice) {
       scheduleText = 'Practice – review date not changed';
-    } else {
-      applySm2(word, answerQuality(isCorrect, secondsTaken));
-      markChanged(word);
+    } else if (isLastStep) {
+      scheduledNow = scheduleWord(word, result);
       scheduleText = 'Next review: ' + describeInterval(word.interval);
+    } else {
+      scheduleText = 'Format ' + (item.step + 1) + ' of ' + item.modes.length
+                   + ' done – this word comes back soon in another format';
     }
   }
 
-  // 3. Wrong answer -> this word comes back a little later in this session
+  // 3. Wrong answer -> the same card (same synonym / antonym) comes back a little later
   if (!isCorrect) {
     const position = Math.min(REPEAT_GAP, session.queue.length);
-    session.queue.splice(position, 0, { word: word, mode: mode, isRepeat: true });
+    session.queue.splice(position, 0, Object.assign({}, item, { isRepeat: true }));
   }
 
-     // 3b. "All 3" -> the next format of this word comes after a few other cards
+  // 3b. "All formats" -> the next format of this word comes after a few other cards
   if (isFirstTry && !isLastStep) {
-    const nextStep = item.step + 1;
     const position = Math.min(STEP_GAP, session.queue.length);
-    session.queue.splice(position, 0, {
-      word: word, modes: item.modes, step: nextStep, mode: item.modes[nextStep], isRepeat: false
-    });
+    session.queue.splice(position, 0, makeCard(word, item.modes, item.step + 1, session.links));
   }
 
   // 4. Show the answer (audio is played here, still inside the tap)
   renderCardFace();
-  renderFeedback(isCorrect, chosen, word, mode, scheduleText);
+  renderFeedback(isCorrect, chosen, item, scheduleText);
   renderProgress();
   byId('btnNext').classList.remove('hidden');
   byId('btnNext').scrollIntoView({ behavior: 'smooth', block: 'nearest' });   // phone: bring Next into view
   if (shouldPlayAudio('answer', mode)) {
-    playWordAudio(word);
+    playCardAudio(item);
   }
 
   // 5. Save on this device, then sync a few seconds later
   if (isFirstTry) {
     try {
-      if (!session.isPractice) {
+      if (scheduledNow) {
         await vocabDb.saveWord(word);
       }
-      await recordAnswer(isCorrect, current.wasNew && !session.isPractice);
+      // A new word counts once for the daily limit: on its first format only
+      const countAsNewWord = current.wasNew && !session.isPractice && item.step === 0;
+      await recordAnswer(isCorrect, countAsNewWord);
       renderStreakBadge();
       scheduleSync();
     } catch (error) {
@@ -1195,33 +1502,80 @@ async function chooseOption(index) {
   }
 }
 
-function renderFeedback(isCorrect, chosen, word, mode, scheduleText) {
+function renderFeedback(isCorrect, chosen, card, scheduleText) {
+  const word = card.word;
   let html;
   if (isCorrect) {
     html = '<div class="result good">✅ Correct!</div>';
   } else {
     html = '<div class="result bad">❌ Not quite</div>';
-    // Explain the wrong choice: what that card really means
-    const chosenMeaning = (mode === 'vi-en') ? chosen.word.vietnamese : chosen.word.english;
-    html += '<div class="hint">You chose “' + escapeHtml(chosen.text) + '” = ' + escapeHtml(chosenMeaning) + '</div>';
+    html += '<div class="hint">' + escapeHtml(explainWrongChoice(chosen, card)) + '</div>';
   }
 
+  // ≈ / ≠ cards: the pair you just practised
+  let pairHtml = '';
+  if (card.mode === 'syn') {
+    pairHtml = '<div class="answer-pair">' + escapeHtml(card.prompt) + ' ≈ ' + escapeHtml(word.english) + '</div>';
+  } else if (card.mode === 'ant') {
+    pairHtml = '<div class="answer-pair">' + escapeHtml(word.english) + ' ≠ ' + escapeHtml(card.answer) + '</div>';
+  }
+
+  let vietnameseHtml = '';
+  if (word.vietnamese) {
+    vietnameseHtml = '<div class="answer-vietnamese">' + escapeHtml(word.vietnamese) + '</div>';
+  }
   let exampleHtml = '';
   if (word.example) {
     exampleHtml = '<div class="answer-example">“' + escapeHtml(word.example) + '”</div>';
   }
 
+  // All synonyms / antonyms of the word, on every card (you learn them while you study)
+  const links = (app.session && app.session.links) || buildLinkIndex(app.words);
+  const synonyms = linkedTexts(links.synonyms, word.english);
+  const antonyms = linkedTexts(links.antonyms, word.english);
+  let linksHtml = '';
+  if (synonyms.length > 0) {
+    linksHtml += '<div class="answer-links">≈ ' + escapeHtml(joinList(synonyms)) + '</div>';
+  }
+  if (antonyms.length > 0) {
+    linksHtml += '<div class="answer-links">≠ ' + escapeHtml(joinList(antonyms)) + '</div>';
+  }
+
   html += `
     <div class="answer">
+      ${pairHtml}
       <div class="answer-english">${escapeHtml(word.english)} <span class="pos">${escapeHtml(word.pos)}</span></div>
-      <div class="answer-vietnamese">${escapeHtml(word.vietnamese)}</div>
+      ${vietnameseHtml}
       ${exampleHtml}
+      ${linksHtml}
       <div class="hint">${escapeHtml(scheduleText)}</div>
     </div>`;
 
   const feedback = byId('feedback');
   feedback.innerHTML = html;
   feedback.classList.remove('hidden');
+}
+
+// What the wrong card you chose really is
+function explainWrongChoice(chosen, card) {
+  const word = card.word;
+  if (chosen.kind === 'antonym') {
+    return 'You chose “' + chosen.text + '” – that is the OPPOSITE of “' + word.english + '”.';
+  }
+  if (chosen.kind === 'synonym') {
+    return 'You chose “' + chosen.text + '” – that has the SAME meaning as “' + word.english + '”, not the opposite.';
+  }
+  if (!chosen.word) {
+    return 'You chose “' + chosen.text + '”.';
+  }
+  // EN → VI and 🎧 show Vietnamese answers: give the English word of the one you chose.
+  // The other formats show English answers: give its Vietnamese meaning.
+  const vietnameseAnswers = (card.mode === 'en-vi' || card.mode === 'listen-vi');
+  const meaning = vietnameseAnswers ? chosen.word.english : chosen.word.vietnamese;
+  if (!meaning) {
+    return 'You chose “' + chosen.text + '”.';
+  }
+  return 'You chose “' + chosen.text + '” = ' + meaning;
 }
 
 function goNext() {
@@ -1236,20 +1590,24 @@ function replayAudio() {
   if (!session || !session.current) return;
   const current = session.current;
   if (!current.answered && !canHearBeforeAnswer(current.item.mode)) return;
-  playWordAudio(current.item.word);
+  playCardAudio(current.item);
 }
 
 function finishSession() {
   const session = app.session;
   stopAudio();
   app.session = null;
+  saveUnfinishedWords(session);            // normally nothing left – just to be safe
 
   let percent = 0;
   if (session.answered > 0) {
     percent = Math.round(100 * session.correct / session.answered);
   }
-  let text = 'You studied ' + session.answered + ' word(s): ' + session.correct
-           + ' correct on the first try (' + percent + '%).';
+  let text = 'You studied ' + session.wordCount + ' word(s)';
+  if (session.answered !== session.wordCount) {
+    text += ' in ' + session.answered + ' cards';           // "All formats": several cards per word
+  }
+  text += ': ' + session.correct + ' correct on the first try (' + percent + '%).';
   if (session.isPractice) {
     text += ' Practice mode – review dates were not changed.';
   }
@@ -1304,6 +1662,8 @@ function startEditWord(id) {
   byId('fTopic').value = word.topic;
   byId('fVietnamese').value = word.vietnamese;
   byId('fExample').value = word.example;
+  setFieldValue('fSynonyms', word.synonyms);
+  setFieldValue('fAntonyms', word.antonyms);
   byId('formTitle').textContent = 'Edit word';
   byId('btnSave').textContent = '💾 Save changes';
   byId('btnCancelEdit').classList.remove('hidden');
@@ -1330,8 +1690,12 @@ async function saveWordFromForm(event) {
   const english = byId('fEnglish').value.trim();
   const vietnamese = byId('fVietnamese').value.trim();
   const pos = byId('fPos').value;
-  if (!english || !vietnamese) {
-    showToast('Please fill in English and Vietnamese');
+  // A synonym / antonym that is the word itself makes no sense: drop it
+  const synonyms = cleanList(removeText(splitList(fieldValue('fSynonyms')), english));
+  const antonyms = cleanList(removeText(splitList(fieldValue('fAntonyms')), english));
+  // Vietnamese is needed for EN ↔ VI and 🎧 cards; a word with only ≈ / ≠ is OK too
+  if (!english || (!vietnamese && !synonyms && !antonyms)) {
+    showToast('Please fill in English and Vietnamese (or at least one synonym / antonym)');
     return;
   }
   const editingId = app.form.editingId;
@@ -1361,6 +1725,8 @@ async function saveWordFromForm(event) {
   word.pos = pos;
   word.topic = byId('fTopic').value.trim();
   word.example = byId('fExample').value.trim();
+  word.synonyms = synonyms;
+  word.antonyms = antonyms;
 
   // New or removed image/audio: the old cloud file is deleted, the new one uploaded at the next sync
   if (app.form.imageChanged) {
@@ -1397,6 +1763,130 @@ async function saveWordFromForm(event) {
     renderTopicSuggestions();
     byId('fEnglish').focus();
   }
+}
+
+// ['reduce', 'decrease'] without 'Reduce' -> ['decrease']
+function removeText(items, text) {
+  const key = normalizeText(text);
+  return items.filter(item => normalizeText(item) !== key);
+}
+
+/* ---------- Add many synonyms / antonyms at once ----------
+   One line per word:   word [: Vietnamese] = synonyms != antonyms
+     reduce = cut down on, decrease != increase
+     harmful : có hại = damaging, detrimental != beneficial
+   "=" and "!=" (also ≠ or <>) can come in any order; both are optional, but one is needed. */
+
+function parseBulkLine(line) {
+  // "reduce = a, b != c" -> ['reduce ', '=', ' a, b ', '!=', ' c']
+  const parts = line.split(/(!=|≠|<>|=)/);
+  let head = parts[0];
+  const synonyms = [];
+  const antonyms = [];
+  for (let i = 1; i < parts.length; i = i + 2) {
+    const separator = parts[i];
+    const items = splitList(parts[i + 1]);
+    if (separator === '=') {
+      synonyms.push(...items);
+    } else {
+      antonyms.push(...items);
+    }
+  }
+
+  // Optional Vietnamese after a colon: "harmful : có hại"
+  let vietnamese = '';
+  const colonIndex = head.indexOf(':');
+  if (colonIndex >= 0) {
+    vietnamese = head.slice(colonIndex + 1).trim();
+    head = head.slice(0, colonIndex);
+  }
+  const english = head.trim().replace(/\s+/g, ' ');
+
+  if (!english) {
+    return { error: 'no word before "=" or "!="' };
+  }
+  if (parts.length === 1) {
+    return { error: 'no "=" (synonyms) or "!=" (antonyms)' };
+  }
+  return {
+    english: english,
+    vietnamese: vietnamese,
+    synonyms: removeText(synonyms, english),
+    antonyms: removeText(antonyms, english)
+  };
+}
+
+async function bulkAddLinks() {
+  const lines = fieldValue('bulkText').split('\n');
+  const topic = fieldValue('bulkTopic').trim();
+  const changedWords = [];
+  const createdWords = [];
+  const errors = [];
+
+  lines.forEach((line, lineIndex) => {
+    if (!line.trim()) return;                              // empty line
+    const parsed = parseBulkLine(line);
+    if (parsed.error) {
+      errors.push('Line ' + (lineIndex + 1) + ': ' + parsed.error);
+      return;
+    }
+
+    // The word you already have (the oldest one if the same English is there twice) …
+    const key = normalizeText(parsed.english);
+    let word = app.words
+      .filter(item => normalizeText(item.english) === key)
+      .sort((a, b) => a.createdAt - b.createdAt)[0];
+    // … or a new word (Vietnamese can be added later in Word list)
+    if (!word) {
+      word = normalizeWordRecord({
+        id: makeId(), createdAt: Date.now() + createdWords.length, english: parsed.english, topic: topic
+      });
+      app.words.push(word);
+      createdWords.push(word);
+    }
+
+    // Add to the lists (no duplicates); keep a Vietnamese meaning you already have
+    word.synonyms = cleanList(word.synonyms + ',' + parsed.synonyms.join(','));
+    word.antonyms = cleanList(word.antonyms + ',' + parsed.antonyms.join(','));
+    if (parsed.vietnamese && !word.vietnamese) {
+      word.vietnamese = parsed.vietnamese;
+    }
+    markChanged(word);
+    if (!changedWords.includes(word)) {
+      changedWords.push(word);
+    }
+  });
+
+  try {
+    await vocabDb.saveManyWords(changedWords);
+  } catch (error) {
+    showToast('Could not save: ' + error.message);
+    return;
+  }
+  if (changedWords.length > 0) {
+    scheduleSync();
+  }
+
+  // Result message
+  const updatedCount = changedWords.length - createdWords.length;
+  let message = '✔ ' + updatedCount + ' word(s) updated, ' + createdWords.length + ' new word(s) added.';
+  const withoutVietnamese = createdWords.filter(word => !word.vietnamese).map(word => word.english);
+  if (withoutVietnamese.length > 0) {
+    message += ' No Vietnamese yet (only ≈ / ≠ cards until you add it in Word list ✏️): '
+             + withoutVietnamese.join(', ') + '.';
+  }
+  if (errors.length > 0) {
+    message += ' ⚠ ' + errors.join(' · ');
+  }
+  const resultBox = byId('bulkResult');
+  if (resultBox) {
+    resultBox.textContent = message;
+  }
+  if (errors.length === 0) {
+    setFieldValue('bulkText', '');                        // all lines done
+  }
+  showToast(errors.length === 0 ? 'Saved ✔' : 'Saved – some lines need fixing');
+  renderTopicSuggestions();
 }
 
 async function setFormImage(file) {
@@ -1466,7 +1956,7 @@ function statusBadge(word) {
   return '<span class="badge">Next ' + describeInterval(daysBetween(today, word.due)) + '</span>';
 }
 
-function getFilteredWords() {
+function getFilteredWords(links) {
   const search = normalizeText(byId('searchBox').value);
   const posFilter = byId('listPos').value;
   const topicFilter = byId('listTopic').value;
@@ -1476,7 +1966,12 @@ function getFilteredWords() {
     if (posFilter && word.pos !== posFilter) return false;
     if (!matchesTopic(word, topicFilter)) return false;
     if (!search) return true;
-    return normalizeText(word.english).includes(search) || normalizeText(word.vietnamese).includes(search);
+    if (normalizeText(word.english).includes(search) || normalizeText(word.vietnamese).includes(search)) {
+      return true;
+    }
+    // also find a word by one of its synonyms / antonyms ("cut down on" finds "reduce")
+    const linked = linkedKeys(links.synonyms, word.english).concat(linkedKeys(links.antonyms, word.english));
+    return linked.some(key => key.includes(search));
   });
 
   words.sort((a, b) => {
@@ -1498,7 +1993,8 @@ function renderWordList() {
   listImageUrls.forEach(url => URL.revokeObjectURL(url));
   listImageUrls = [];
 
-  const words = getFilteredWords();
+  const links = buildLinkIndex(app.words);
+  const words = getFilteredWords(links);
   byId('listCount').textContent = words.length + ' of ' + app.words.length + ' words';
 
   if (app.words.length === 0) {
@@ -1523,12 +2019,27 @@ function renderWordList() {
     if (word.topic) {
       topicTag = '<span class="tag">' + escapeHtml(word.topic) + '</span>';
     }
+    let vietnameseHtml = escapeHtml(word.vietnamese);
+    if (!word.vietnamese) {
+      vietnameseHtml = '<span class="muted">(no Vietnamese yet – ✏️ to add)</span>';
+    }
+    // Synonyms / antonyms, both ways (also the ones other words list for this word)
+    const synonyms = linkedTexts(links.synonyms, word.english);
+    const antonyms = linkedTexts(links.antonyms, word.english);
+    let linksHtml = '';
+    if (synonyms.length > 0) {
+      linksHtml += '<div class="word-links">≈ ' + escapeHtml(joinList(synonyms)) + '</div>';
+    }
+    if (antonyms.length > 0) {
+      linksHtml += '<div class="word-links">≠ ' + escapeHtml(joinList(antonyms)) + '</div>';
+    }
     return `
       <div class="word-row" data-id="${escapeHtml(word.id)}">
         ${thumbnail}
         <div class="word-main">
           <div><strong>${escapeHtml(word.english)}</strong> <span class="pos">${escapeHtml(word.pos)}</span> ${topicTag}</div>
-          <div class="word-vi">${escapeHtml(word.vietnamese)}</div>
+          <div class="word-vi">${vietnameseHtml}</div>
+          ${linksHtml}
         </div>
         ${statusBadge(word)}
         <div class="word-actions">
@@ -1702,7 +2213,7 @@ async function importBackup(file) {
     backup.words.forEach(raw => {
       const record = Object.assign({}, raw, { image: dataUrlOrNull(raw.image), audio: dataUrlOrNull(raw.audio), dirty: true });
       const word = normalizeWordRecord(record);
-      if (!word.english || !word.vietnamese || word.deleted) return;
+      if (!word.english || word.deleted) return;          // a word may have no Vietnamese (only ≈ / ≠)
       const local = localById.get(word.id);
       if (local && local.updatedAt >= word.updatedAt) return;
       if (local) {
@@ -1760,7 +2271,7 @@ async function importBackup(file) {
     // 3. Settings (but keep this device's voice)
     if (backup.settings) {
       const voiceName = app.settings.voiceName;
-      app.settings = Object.assign({}, DEFAULT_SETTINGS, backup.settings, { voiceName: voiceName });
+      app.settings = upgradeSettings(Object.assign({}, DEFAULT_SETTINGS, backup.settings, { voiceName: voiceName }));
       await saveSettings();
     }
 
@@ -1803,6 +2314,7 @@ function bindEvents() {
     radio.addEventListener('change', () => {
       app.settings.studyMode = radio.value;
       saveSettings();
+      renderDashboard();                  // the hint shows how many cards this format makes
     });
   });
   byId('studyTopic').addEventListener('change', () => {
@@ -1855,6 +2367,11 @@ function bindEvents() {
     playAudioBlob(app.form.audioBlob);
   });
   byId('btnRecord').addEventListener('click', toggleRecording);
+  // Add many synonyms / antonyms (checked: an older cached index.html may not have it yet)
+  const bulkButton = byId('btnBulkAdd');
+  if (bulkButton) {
+    bulkButton.addEventListener('click', bulkAddLinks);
+  }
   byId('btnPlayFormAudio').addEventListener('click', playFormAudio);
   byId('btnRemoveAudio').addEventListener('click', () => {
     app.form.audioBlob = null;
@@ -1939,7 +2456,7 @@ async function init() {
     };
     app.deviceId = await loadDeviceId();
     const savedSettings = await vocabDb.getMeta('settings');
-    app.settings = Object.assign({}, DEFAULT_SETTINGS, savedSettings || {});
+    app.settings = upgradeSettings(Object.assign({}, DEFAULT_SETTINGS, savedSettings || {}));
     app.mediaDeletes = (await vocabDb.getMeta('mediaDeletes')) || [];
 
     const records = (await vocabDb.getAllWords()).map(normalizeWordRecord);

@@ -5,7 +5,7 @@
    Your words are NOT stored here – they are in IndexedDB (and in Supabase).
    ========================================================================== */
 
-const CACHE_NAME = 'my-vocabulary-v2';
+const CACHE_NAME = 'my-vocabulary-v4';
 const APP_FILES = [
   './',
   './index.html',
@@ -39,7 +39,10 @@ self.addEventListener('activate', event => {
 function fetchWithTimeout(request) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('timeout')), NETWORK_TIMEOUT_MS);
-    fetch(request).then(
+    // cache: 'no-cache' = always ask the server if the file changed.
+    // GitHub Pages lets browsers keep files for 10 minutes, so without this you could get
+    // a new cloud.js together with an old index.html after an update.
+    fetch(request, { cache: 'no-cache' }).then(
       response => {
         clearTimeout(timer);
         resolve(response);
