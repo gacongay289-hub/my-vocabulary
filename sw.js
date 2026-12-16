@@ -5,13 +5,14 @@
    Your words are NOT stored here – they are in IndexedDB (and in Supabase).
    ========================================================================== */
 
-const CACHE_NAME = 'my-vocabulary-v5';
+const CACHE_NAME = 'my-vocabulary-v7';
 const APP_FILES = [
   './',
   './index.html',
   './config.js',
   './cloud.js',
   './app.js',
+  './tts-worker.js',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
@@ -31,7 +32,10 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then(names => Promise.all(names.filter(name => name !== CACHE_NAME).map(name => caches.delete(name))))
+      // delete only OUR old versions – never other caches, e.g. "transformers-cache" (the Kokoro voice model)
+      .then(names => Promise.all(names
+        .filter(name => name.startsWith('my-vocabulary-') && name !== CACHE_NAME)
+        .map(name => caches.delete(name))))
       .then(() => self.clients.claim())
   );
 });

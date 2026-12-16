@@ -255,6 +255,7 @@ function rowToWord(row) {
     antonyms: row.antonyms || '',
     imagePath: row.image_path || '',
     audioPath: row.audio_path || '',
+    audioSource: audioSourceFromPath(row.audio_path || ''),
     createdAt: Number(row.created_at),
     reps: Number(row.reps),
     ease: Number(row.ease),
@@ -404,7 +405,9 @@ async function uploadWordFile(word, kind) {
   const blob = word[kind];
   if (!blob || word[pathField]) return;
   const extension = fileExtension(blob.type, kind === 'image' ? 'jpg' : 'mp3');
-  const path = cloud.session.userId + '/' + word.id + '/' + kind + '-' + Date.now() + '.' + extension;
+  // Audio made by the voice service is named "audio-tts-…", so every device can tell it from your own recording
+  const fileKind = (kind === 'audio' && word.audioSource === 'tts') ? 'audio-tts' : kind;
+  const path = cloud.session.userId + '/' + word.id + '/' + fileKind + '-' + Date.now() + '.' + extension;
   await uploadFile(path, blob);
   if (word[kind] === blob && !word[pathField]) {
     word[pathField] = path;
@@ -511,6 +514,9 @@ async function syncNow() {
       refreshCurrentView();
     }
     downloadMissingMedia();                // runs in the background
+    if (app.settings.autoSpeech !== false) {
+      queueSpeech(app.words.filter(wordNeedsSpeech));   // also in the background
+    }
   } catch (error) {
     console.warn('Sync failed:', error);
     if (error.signedOut) {
@@ -621,6 +627,332 @@ async function downloadMissingMedia() {
   }
 }
 
+/* ---------- Audio files made automatically ----------
+   A word without audio gets a real audio file, saved as the word's audio; the normal
+   sync uploads it for your other devices. Your own recordings are never replaced.
+   Two ways to make it (Settings → Audio files):
+     'local' : Kokoro (kokoro-js) runs in THIS browser – free, no account (tts-worker.js)
+     'cloud' : the Edge Function "tts" asks Azure / Google (needs a key in Supabase)
+   One word at a time. The free Azure tier allows 20 per minute, so it pauses between words. */
+
+const SPEECH_GAP_MS = { azure: 3200, google: 400, kokoro: 0 };   // pause between two words
+const SPEECH_BUSY_WAIT_MS = 60000;                     // "too many requests": wait 1 minute, then go on
+const SPEECH_MAX_TEXT = 200;                           // longer text is not turned into audio
+const KOKORO_VOICES = { uk: 'bf_emma', us: 'af_heart' };   // the best British / American Kokoro voices
+const KOKORO_SPEED = 0.9;                              // a little slower than normal – easier for learners
+
+const speech = {
+  queue: [],          // ids of words waiting for audio
+  running: false,
+  done: 0,            // created in this run
+  total: 0,
+  error: '',          // why it stopped (shown in Settings)
+  waitUntil: 0,       // > now while waiting after "too many requests"
+  gapMs: SPEECH_GAP_MS,
+  busyWaitMs: SPEECH_BUSY_WAIT_MS,
+  testLibrary: ''     // tests only: a fake kokoro library on the same website
+};
+
+const kokoro = {
+  worker: null,
+  nextId: 1,
+  pending: new Map(), // job id -> { resolve, reject }
+  downloading: false, // true while the voice model downloads (first time)
+  percent: 0
+};
+
+function wait(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+// "…/audio-tts-123.mp3" = made automatically, other paths = your own recording
+function audioSourceFromPath(path) {
+  if (!path) return '';
+  return /\/audio-tts-[^\/]*$/.test(path) ? 'tts' : 'own';
+}
+
+// A word that has no audio at all (no file here, none in the cloud)
+function wordNeedsSpeech(word) {
+  return !word.deleted && Boolean(word.english) && word.english.length <= SPEECH_MAX_TEXT
+         && !word.audio && !word.audioPath;
+}
+
+function speechEngine() {
+  return app.settings.ttsEngine === 'cloud' ? 'cloud' : 'local';
+}
+
+// Phones are too small for the voice model: by default they only play the files the laptop made
+function isPhoneOrTablet() {
+  const appleTablet = navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent);
+  return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || appleTablet;
+}
+
+function speechAllowedHere() {
+  if (app.settings.speechHere === true || app.settings.speechHere === false) {
+    return app.settings.speechHere;
+  }
+  return !isPhoneOrTablet();
+}
+
+// Can this device make audio files right now?
+function canCreateSpeechHere() {
+  if (!speechAllowedHere()) return false;
+  if (speechEngine() === 'cloud') return isCloudConfigured() && Boolean(cloud.session);
+  return typeof Worker === 'function';
+}
+
+// Without asking you: only when the big voice model is already in this browser (or in the cloud mode)
+function speechRunsAutomatically() {
+  return canCreateSpeechHere() && (speechEngine() === 'cloud' || app.settings.kokoroReady === true);
+}
+
+/* --- Kokoro in this browser (tts-worker.js) --- */
+
+function getKokoroWorker() {
+  if (kokoro.worker) return kokoro.worker;
+  let url = 'tts-worker.js';
+  if (speech.testLibrary) {
+    url = url + '?lib=' + encodeURIComponent(speech.testLibrary);
+  }
+  const worker = new Worker(url, { type: 'module' });
+  worker.addEventListener('message', event => {
+    const message = event.data;
+    if (message.type === 'progress') {
+      kokoro.downloading = true;
+      kokoro.percent = message.percent;
+      renderSpeechPanel();
+    } else if (message.type === 'ready') {
+      kokoro.downloading = false;
+      if (app.settings.kokoroReady !== true) {
+        app.settings.kokoroReady = true;     // the model is saved in this browser now
+        saveSettings();
+      }
+    } else if (message.type === 'result' || message.type === 'error') {
+      const job = kokoro.pending.get(message.id);
+      kokoro.pending.delete(message.id);
+      if (!job) return;
+      if (message.type === 'result') {
+        job.resolve(message.wav);
+      } else {
+        job.reject(new Error(message.message));
+      }
+    }
+  });
+  worker.addEventListener('error', event => {
+    // the worker itself could not start (very old browser, or tts-worker.js missing)
+    const error = new Error('WORKER: ' + (event.message || 'the voice worker could not start'));
+    kokoro.pending.forEach(job => job.reject(error));
+    kokoro.pending.clear();
+    kokoro.worker = null;
+    kokoro.downloading = false;
+    event.preventDefault();
+  });
+  kokoro.worker = worker;
+  return worker;
+}
+
+async function createLocalSpeech(text, accent) {
+  const wav = await new Promise((resolve, reject) => {
+    const id = kokoro.nextId;
+    kokoro.nextId = kokoro.nextId + 1;
+    kokoro.pending.set(id, { resolve: resolve, reject: reject });
+    getKokoroWorker().postMessage({
+      type: 'generate', id: id, text: text, voice: KOKORO_VOICES[accent], speed: KOKORO_SPEED
+    });
+  });
+  return { blob: new Blob([wav], { type: 'audio/wav' }), provider: 'kokoro' };
+}
+
+/* --- Cloud: the Edge Function "tts" (Azure / Google) --- */
+
+async function createCloudSpeech(text, accent) {
+  const response = await cloudFetch('/functions/v1/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: text, accent: accent })
+  });
+  const blob = await response.blob();
+  if (blob.size === 0) {
+    throw new Error('the voice service sent an empty file');
+  }
+  return {
+    blob: new Blob([blob], { type: 'audio/mpeg' }),
+    provider: response.headers.get('X-TTS-Provider') || 'azure'
+  };
+}
+
+function createSpeech(text, accent) {
+  if (speechEngine() === 'cloud') {
+    return createCloudSpeech(text, accent);
+  }
+  return createLocalSpeech(text, accent);
+}
+
+function explainSpeechError(error) {
+  const message = String(error && error.message ? error.message : error);
+  // Kokoro in this browser
+  if (message.startsWith('LIBRARY:')) {
+    return 'Could not load kokoro-js from cdn.jsdelivr.net – your network may block it. '
+         + 'Try another network, or choose "Cloud" below.';
+  }
+  if (message.startsWith('MODEL:')) {
+    return 'Could not download the voice model from huggingface.co – your network may block it. '
+         + 'Try another network, or choose "Cloud" below.';
+  }
+  if (message.startsWith('WORKER:')) {
+    return 'This browser cannot run the voice model – use a recent Chrome, Edge or Safari.';
+  }
+  // Cloud (Edge Function)
+  if (error instanceof TypeError) {
+    // offline – or the browser blocked the answer (CORS), e.g. when "Verify JWT" is still on
+    return 'Could not reach the Edge Function "tts". If your internet works: check that the function exists '
+         + 'and that "Verify JWT with legacy secret" is OFF. It tries again at the next sync.';
+  }
+  if (error.status === 404) {
+    return 'The Edge Function "tts" is not there yet: create it in Supabase → Edge Functions (see the setup steps).';
+  }
+  if (error.status === 401) {
+    return 'The Edge Function refused your login: open the function in Supabase and turn OFF "Verify JWT with legacy secret".';
+  }
+  return message;
+}
+
+// Add words to the queue (no duplicates) and start it.
+// userAsked = you pressed "Create audio now": that may download the voice model the first time.
+function queueSpeech(words, userAsked) {
+  if (userAsked) {
+    if (!canCreateSpeechHere()) return;
+  } else if (!speechRunsAutomatically() || app.settings.autoSpeech === false) {
+    return;                                        // automatic is off, or the voice model is not here yet
+  }
+  let added = 0;
+  words.forEach(word => {
+    if (wordNeedsSpeech(word) && !speech.queue.includes(word.id)) {
+      speech.queue.push(word.id);
+      added = added + 1;
+    }
+  });
+  if (added > 0) {
+    speech.error = '';
+    speech.total = speech.total + added;
+    renderSpeechPanel();
+  }
+  runSpeechQueue();
+}
+
+async function runSpeechQueue() {
+  if (speech.running) return;
+  speech.running = true;
+  let createdCount = 0;
+  try {
+    while (speech.queue.length > 0 && canCreateSpeechHere()) {
+      if (speechEngine() === 'cloud' && !navigator.onLine) break;
+      const word = app.words.find(item => item.id === speech.queue[0]);
+      if (!word || !wordNeedsSpeech(word)) {      // deleted, or it got audio meanwhile
+        speech.queue.shift();
+        speech.total = Math.max(0, speech.total - 1);
+        continue;
+      }
+      const text = word.english;
+      let result;
+      try {
+        result = await createSpeech(text, app.settings.ttsAccent === 'us' ? 'us' : 'uk');
+      } catch (error) {
+        if (error.status === 429) {                // the voice service is busy: wait, then the same word again
+          speech.waitUntil = Date.now() + speech.busyWaitMs;
+          renderSpeechPanel();
+          await wait(speech.busyWaitMs);
+          speech.waitUntil = 0;
+          continue;
+        }
+        speech.error = explainSpeechError(error);
+        console.warn('Creating audio failed:', error);
+        break;                                     // stop; the words stay in the queue for the next try
+      }
+      // Save it – unless the word changed while we waited (other English, or you added your own audio)
+      if (word.english === text && wordNeedsSpeech(word)) {
+        word.audio = result.blob;
+        word.audioSource = 'tts';
+        markChanged(word);
+        await vocabDb.saveWord(word);
+        createdCount = createdCount + 1;
+        speech.done = speech.done + 1;
+      }
+      speech.queue.shift();
+      renderSpeechPanel();
+      const gap = speech.gapMs[result.provider];
+      if (speech.queue.length > 0 && gap) {
+        await wait(gap);
+      }
+    }
+  } finally {
+    speech.running = false;
+    kokoro.downloading = false;
+    if (speech.queue.length === 0) {
+      speech.done = 0;
+      speech.total = 0;
+    }
+    if (createdCount > 0) {
+      scheduleSync();                              // upload the new files for your other devices
+      if (isViewActive('list')) renderWordList();
+    }
+    renderSpeechPanel();
+  }
+}
+
+// Settings → "Audio files" (checked: an older cached index.html may not have the panel)
+function renderSpeechPanel() {
+  const info = byId('speechInfo');
+  const button = byId('btnCreateSpeech');
+  if (!info || !button) return;
+  const engine = speechEngine();
+  const missing = app.words.filter(wordNeedsSpeech).length;
+  let text;
+  if (!speechAllowedHere()) {
+    text = 'Turned off on this device – your other device makes the files, this one plays them.';
+  } else if (engine === 'cloud' && !(isCloudConfigured() && cloud.session)) {
+    text = 'Sign in (Account & sync) to use the cloud voice.';
+  } else if (speech.running && kokoro.downloading) {
+    text = '⏳ Downloading the voice model (only the first time): ' + kokoro.percent + '%…';
+  } else if (speech.running && speech.waitUntil > Date.now()) {
+    text = '⏳ The voice service is busy – waiting a minute… (' + speech.done + ' / ' + speech.total + ' done)';
+  } else if (speech.running) {
+    text = '⏳ Creating audio: ' + speech.done + ' / ' + speech.total + '…';
+  } else if (missing === 0) {
+    text = '✔ Every word has an audio file.';
+  } else {
+    text = missing + ' word(s) have no audio file yet.';
+    if (engine === 'local' && app.settings.kokoroReady !== true) {
+      text += ' Press the button: the first time it downloads the voice model (about 100 MB).';
+    }
+  }
+  if (speech.error) {
+    text = text + ' ⚠ ' + speech.error;
+  }
+  info.textContent = text;
+  info.classList.toggle('error', Boolean(speech.error));
+  button.disabled = !canCreateSpeechHere() || speech.running || missing === 0;
+
+  setFieldValue('sTtsEngine', engine);
+  setFieldValue('sTtsAccent', app.settings.ttsAccent === 'us' ? 'us' : 'uk');
+  const autoBox = byId('sAutoSpeech');
+  if (autoBox) {
+    autoBox.checked = app.settings.autoSpeech !== false;
+  }
+  const hereBox = byId('sSpeechHere');
+  if (hereBox) {
+    hereBox.checked = speechAllowedHere();
+  }
+  const cloudHelp = byId('speechCloudHelp');
+  if (cloudHelp) {
+    cloudHelp.classList.toggle('hidden', engine !== 'cloud');
+  }
+  const localHelp = byId('speechLocalHelp');
+  if (localHelp) {
+    localHelp.classList.toggle('hidden', engine !== 'local');
+  }
+}
+
 /* ---------- Sync status on screen ---------- */
 
 function setSyncStatus(status, detail) {
@@ -676,6 +1008,7 @@ function renderSyncBadge() {
 }
 
 function renderAccountPanel() {
+  renderSpeechPanel();                     // the audio-file panel depends on the login too
   const configured = isCloudConfigured();
   const signedIn = Boolean(cloud.session);
   byId('cloudNotConfigured').classList.toggle('hidden', configured);
@@ -809,7 +1142,50 @@ async function handleSignOut() {
   showToast('Signed out – your words stay on this device');
 }
 
+function bindSpeechEvents() {
+  const button = byId('btnCreateSpeech');
+  if (button) {
+    button.addEventListener('click', () => {
+      speech.error = '';
+      queueSpeech(app.words.filter(wordNeedsSpeech), true);
+      renderSpeechPanel();
+    });
+  }
+  const engine = byId('sTtsEngine');
+  if (engine) {
+    engine.addEventListener('change', () => {
+      app.settings.ttsEngine = engine.value;
+      speech.error = '';
+      saveSettings();
+      renderSpeechPanel();
+    });
+  }
+  const hereBox = byId('sSpeechHere');
+  if (hereBox) {
+    hereBox.addEventListener('change', () => {
+      app.settings.speechHere = hereBox.checked;
+      saveSettings();
+      renderSpeechPanel();
+    });
+  }
+  const accent = byId('sTtsAccent');
+  if (accent) {
+    accent.addEventListener('change', () => {
+      app.settings.ttsAccent = accent.value;
+      saveSettings();
+    });
+  }
+  const autoBox = byId('sAutoSpeech');
+  if (autoBox) {
+    autoBox.addEventListener('change', () => {
+      app.settings.autoSpeech = autoBox.checked;
+      saveSettings();
+    });
+  }
+}
+
 function bindCloudEvents() {
+  bindSpeechEvents();
   byId('signInForm').addEventListener('submit', handleSignIn);
   byId('btnSyncNow').addEventListener('click', () => syncNow());
   byId('btnSignOut').addEventListener('click', handleSignOut);

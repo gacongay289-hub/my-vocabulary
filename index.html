@@ -181,6 +181,12 @@
   .ipa-keys { display: flex; flex-wrap: wrap; gap: 4px; margin: -6px 0 6px; }
   .ipa-keys button { min-width: 34px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font: inherit; font-size: 0.95rem; cursor: pointer; }
   .ipa-keys button:active { background: var(--primary-soft); }
+  /* Audio files made automatically */
+  .speech-info { margin: 8px 0 10px; font-size: 0.92rem; }
+  .speech-info.error { color: #b91c1c; }
+  #speechPanel .btn { margin-bottom: 14px; }
+  .check-line { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+  .check-line input { width: 18px; height: 18px; margin: 0; }
   .answer-pair { font-size: 1.1rem; font-weight: 700; color: var(--primary); margin-bottom: 6px; }
   .answer-links, .word-links { font-size: 0.88rem; color: #374151; margin-top: 4px; }
   .muted { color: var(--muted); }
@@ -506,6 +512,33 @@ a large number of = many, numerous</pre>
           <option value="answer">Only after I answer</option>
         </select>
       </label>
+    </div>
+
+    <!-- Real MP3 files made by a voice service (Edge Function "tts"): they play everywhere,
+         also on an iPhone in silent mode, where the browser voice is often quiet -->
+    <div class="panel" id="speechPanel">
+      <h3>🔊 Audio files (made automatically)</h3>
+      <p class="hint">Every word without your own recording gets a real audio file, saved in your database and
+        played on all your devices. Your own recordings are never replaced.</p>
+      <p id="speechInfo" class="speech-info"></p>
+      <button class="btn primary" id="btnCreateSpeech">🔊 Create audio now</button>
+      <label>Made by
+        <select id="sTtsEngine">
+          <option value="local">💻 This browser – Kokoro (free, no account)</option>
+          <option value="cloud">☁️ Cloud – Edge Function "tts" (Azure / Google)</option>
+        </select>
+      </label>
+      <p class="hint form-note" id="speechLocalHelp">The first time, the voice model (about 100 MB) downloads from
+        huggingface.co and stays in this browser. Better on a computer: a phone just plays the files.</p>
+      <p class="hint form-note hidden" id="speechCloudHelp">Needs the Edge Function "tts" with an Azure or Google key in Supabase.</p>
+      <label>Accent of new audio files
+        <select id="sTtsAccent">
+          <option value="uk">🇬🇧 British (UK)</option>
+          <option value="us">🇺🇸 American (US)</option>
+        </select>
+      </label>
+      <label class="check-line"><input type="checkbox" id="sSpeechHere"> Create audio files on this device</label>
+      <label class="check-line"><input type="checkbox" id="sAutoSpeech"> Create them automatically (after saving and after each sync)</label>
     </div>
 
     <div class="panel">

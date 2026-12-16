@@ -48,6 +48,11 @@ const DEFAULT_SETTINGS = {
   imageWhen: 'question',  // 'question' | 'answer'
   voiceName: '',          // '' = choose an English voice automatically
   voiceRate: 0.9,         // text-to-speech speed
+  ttsAccent: 'uk',        // accent of audio files made automatically: 'uk' | 'us'
+  ttsEngine: 'local',     // who makes them: 'local' (Kokoro in this browser) | 'cloud' (Edge Function)
+  speechHere: null,       // make them on this device? null = yes on a computer, no on a phone
+  kokoroReady: false,     // the Kokoro voice model is already downloaded in this browser
+  autoSpeech: true,       // make audio files automatically after each sync
   lastExport: ''          // date of the last backup, 'YYYY-MM-DD'
 };
 
@@ -339,7 +344,7 @@ const vocabDb = {
      pronunciation: '' (IPA, e.g. "/səˈsteɪnəbl/"),
      synonyms: '' / antonyms: '' (lists separated by commas),
      image: Blob | null, imagePath: '' (file path in the cloud),
-     audio: Blob | null, audioPath: '',
+     audio: Blob | null, audioPath: '', audioSource: 'own' | 'tts' | '',
      createdAt: timestamp,
      // spaced repetition data (SM-2)
      reps, ease, interval, due: 'YYYY-MM-DD', lapses, lastReview ('' = NEW word),
@@ -359,7 +364,7 @@ const app = {
   deviceId: '',       // random id of this browser
   mediaDeletes: [],   // cloud files to delete at the next sync
   session: null,      // the current study session (see startSession)
-  form: { editingId: null, imageBlob: null, audioBlob: null, imageChanged: false, audioChanged: false },
+  form: { editingId: null, imageBlob: null, audioBlob: null, audioSource: '', imageChanged: false, audioChanged: false },
   voices: []          // English text-to-speech voices
 };
 
@@ -380,6 +385,7 @@ function normalizeWordRecord(raw) {
     imagePath: String(raw.imagePath || ''),
     audio: raw.audio || null,
     audioPath: String(raw.audioPath || ''),
+    audioSource: guessAudioSource(raw),           // 'own' (your recording/file) | 'tts' (made automatically) | ''
     createdAt: createdAt,
     reps: Number(raw.reps) || 0,
     ease: Number(raw.ease) || 2.5,
@@ -395,6 +401,13 @@ function normalizeWordRecord(raw) {
 
 function isNewWord(word) {
   return !word.lastReview;
+}
+
+// Where a word's audio came from. Files made by the voice service are named "…/audio-tts-…".
+function guessAudioSource(raw) {
+  if (raw.audioSource === 'tts' || raw.audioSource === 'own') return raw.audioSource;
+  if (/\/audio-tts-[^\/]*$/.test(String(raw.audioPath || ''))) return 'tts';
+  return (raw.audioPath || raw.audio) ? 'own' : '';
 }
 
 // Settings saved by older versions: "All 3" is now "All formats"
@@ -699,6 +712,7 @@ async function toggleRecording() {
       clearTimeout(recordTimer);
       stream.getTracks().forEach(track => track.stop());     // turn the microphone off
       app.form.audioBlob = new Blob(chunks, { type: (recorder.mimeType || 'audio/webm').split(';')[0] });
+      app.form.audioSource = 'own';
       app.form.audioChanged = true;
       setRecordButton(false);
       updateAudioStatus();
@@ -1666,7 +1680,7 @@ function renderTopicSuggestions() {
 }
 
 function resetForm() {
-  app.form = { editingId: null, imageBlob: null, audioBlob: null, imageChanged: false, audioChanged: false };
+  app.form = { editingId: null, imageBlob: null, audioBlob: null, audioSource: '', imageChanged: false, audioChanged: false };
   byId('wordForm').reset();
   byId('formTitle').textContent = 'Add a new word';
   byId('btnSave').textContent = '💾 Save word';
@@ -1679,7 +1693,10 @@ function startEditWord(id) {
   const word = app.words.find(item => item.id === id);
   if (!word) return;
   resetForm();
-  app.form = { editingId: id, imageBlob: word.image, audioBlob: word.audio, imageChanged: false, audioChanged: false };
+  app.form = {
+    editingId: id, imageBlob: word.image, audioBlob: word.audio, audioSource: word.audioSource,
+    imageChanged: false, audioChanged: false
+  };
   byId('fEnglish').value = word.english;
   byId('fPos').value = word.pos;
   byId('fTopic').value = word.topic;
@@ -1753,6 +1770,7 @@ async function saveWordFromForm(event) {
   } else {
     word = normalizeWordRecord({ id: makeId(), createdAt: Date.now() });
   }
+  const oldEnglish = word.english;
   word.english = english;
   word.vietnamese = vietnamese;
   word.pos = pos;
@@ -1772,6 +1790,13 @@ async function saveWordFromForm(event) {
     await queueMediaDelete(word.audioPath);
     word.audio = app.form.audioBlob;
     word.audioPath = '';
+    word.audioSource = word.audio ? 'own' : '';
+  } else if (word.audioSource === 'tts' && normalizeText(oldEnglish) !== normalizeText(english)) {
+    // The English changed: the audio made for the old text is wrong now – a new one is made below
+    await queueMediaDelete(word.audioPath);
+    word.audio = null;
+    word.audioPath = '';
+    word.audioSource = '';
   }
   markChanged(word);
 
@@ -1785,6 +1810,10 @@ async function saveWordFromForm(event) {
     app.words.push(word);
   }
   scheduleSync();
+  // No audio yet: ask the voice service for an MP3 (in the background; needs sign-in)
+  if (typeof queueSpeech === 'function') {
+    queueSpeech([word]);
+  }
 
   const keptTopic = word.topic;
   resetForm();
@@ -1923,6 +1952,9 @@ async function bulkAddLinks() {
   if (changedWords.length > 0) {
     scheduleSync();
   }
+  if (typeof queueSpeech === 'function') {
+    queueSpeech(createdWords);                           // audio files for the new words
+  }
 
   // Result message
   const updatedCount = changedWords.length - createdWords.length;
@@ -1964,11 +1996,22 @@ function updateImagePreview() {
 
 function updateAudioStatus() {
   const audioBlob = app.form.audioBlob;
-  if (audioBlob) {
-    byId('audioStatus').textContent = '✔ Audio attached (' + Math.max(1, Math.round(audioBlob.size / 1024)) + ' KB)';
+  const editedWord = app.form.editingId ? app.words.find(item => item.id === app.form.editingId) : null;
+  const canCreateAudio = typeof speechRunsAutomatically === 'function' && speechRunsAutomatically();
+  let text;
+  if (audioBlob && app.form.audioSource === 'tts') {
+    text = '✔ Audio made automatically (' + Math.max(1, Math.round(audioBlob.size / 1024)) + ' KB). '
+         + 'Record or choose a file to use your own instead.';
+  } else if (audioBlob) {
+    text = '✔ Your audio is attached (' + Math.max(1, Math.round(audioBlob.size / 1024)) + ' KB)';
+  } else if (!app.form.audioChanged && editedWord && editedWord.audioPath) {
+    text = '⏳ The audio file is in the cloud – downloading…';
+  } else if (canCreateAudio) {
+    text = 'No audio yet – a real audio file will be made automatically when you save.';
   } else {
-    byId('audioStatus').textContent = 'No audio file – the browser voice will read the English word.';
+    text = 'No audio file – the browser voice will read the English word (Settings → Audio files makes real ones).';
   }
+  byId('audioStatus').textContent = text;
   byId('btnRemoveAudio').classList.toggle('hidden', !audioBlob);
 }
 
@@ -2169,7 +2212,7 @@ async function saveSettings() {
 }
 
 function renderSettings() {
-  renderAccountPanel();
+  renderAccountPanel();                   // also draws the "Audio files" panel (cloud.js)
   byId('sNewPerDay').value = app.settings.newPerDay;
   byId('sAutoPlay').value = app.settings.autoPlay;
   byId('sImageWhen').value = app.settings.imageWhen;
@@ -2329,10 +2372,14 @@ async function importBackup(file) {
     await vocabDb.saveHistoryRows(historyToSave);
     rebuildHistoryTotals();
 
-    // 3. Settings (but keep this device's voice)
+    // 3. Settings (but keep what belongs to this device: its voice, and the audio-file settings)
     if (backup.settings) {
-      const voiceName = app.settings.voiceName;
-      app.settings = upgradeSettings(Object.assign({}, DEFAULT_SETTINGS, backup.settings, { voiceName: voiceName }));
+      const thisDevice = {
+        voiceName: app.settings.voiceName,
+        speechHere: app.settings.speechHere,
+        kokoroReady: app.settings.kokoroReady
+      };
+      app.settings = upgradeSettings(Object.assign({}, DEFAULT_SETTINGS, backup.settings, thisDevice));
       await saveSettings();
     }
 
@@ -2423,6 +2470,7 @@ function bindEvents() {
     const file = event.target.files[0];
     if (!file) return;
     app.form.audioBlob = new Blob([file], { type: file.type || 'audio/mpeg' });
+    app.form.audioSource = 'own';
     app.form.audioChanged = true;
     updateAudioStatus();
     playAudioBlob(app.form.audioBlob);
@@ -2446,6 +2494,7 @@ function bindEvents() {
   byId('btnPlayFormAudio').addEventListener('click', playFormAudio);
   byId('btnRemoveAudio').addEventListener('click', () => {
     app.form.audioBlob = null;
+    app.form.audioSource = '';
     app.form.audioChanged = true;
     byId('fAudioFile').value = '';
     updateAudioStatus();
