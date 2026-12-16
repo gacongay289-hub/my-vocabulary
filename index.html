@@ -190,6 +190,19 @@
   .answer-pair { font-size: 1.1rem; font-weight: 700; color: var(--primary); margin-bottom: 6px; }
   .answer-links, .word-links { font-size: 0.88rem; color: #374151; margin-top: 4px; }
   .muted { color: var(--muted); }
+  /* ✍️ Writing cards */
+  .write-box { background: var(--card); border-radius: var(--radius); padding: 16px 20px; margin-bottom: 14px; box-shadow: var(--shadow); }
+  .write-inputs { display: grid; gap: 10px; margin-bottom: 12px; }
+  .write-inputs input[type="text"] { margin: 0; padding: 12px 14px; font-size: 1.2rem; border-width: 2px; }
+  .write-inputs input.ok { border-color: var(--green); background: var(--green-soft); color: var(--text); }
+  .write-inputs input.bad { border-color: var(--red); background: var(--red-soft); color: var(--text); }
+  .write-box .button-row { margin: 0; }
+  .write-box .hint:empty, #audioTestResult:empty { display: none; }
+  .write-results { list-style: none; padding: 0; margin: 8px 0 4px; }
+  .write-results li { margin: 3px 0; font-weight: 600; }
+  .write-results li.ok { color: var(--green); }
+  .write-results li.bad { color: var(--red); }
+  .write-results .muted { font-weight: 400; }
   .form-note { margin: -4px 0 14px; }
   .bulk-example { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 10px; padding: 8px 12px; font-size: 0.85rem; white-space: pre-wrap; margin: 8px 0 10px; }
   #bulkPanel textarea { width: 100%; margin-bottom: 10px; }
@@ -305,8 +318,16 @@
         <label><input type="radio" name="studyMode" value="vi-en"> Vietnamese → English</label>
         <label><input type="radio" name="studyMode" value="listen-vi"> 🎧 Listen → Vietnamese</label>
         <label><input type="radio" name="studyMode" value="synant"> ≈ ≠ Synonyms &amp; antonyms only</label>
-        <label class="mode-wide"><input type="radio" name="studyMode" value="mixed"> 🔀 Mixed (random)</label>
+        <label><input type="radio" name="studyMode" value="write"> ✍️ Writing – type English, ≈, ≠</label>
+        <label><input type="radio" name="studyMode" value="mixed"> 🔀 Mixed (random)</label>
       </div>
+      <label id="writeCountRow" class="hidden">✍️ Synonyms / antonyms to write on one card
+        <select id="writeCount">
+          <option value="1">1 word</option>
+          <option value="2">2 words</option>
+          <option value="3">3 words</option>
+        </select>
+      </label>
       <label>Topic
         <select id="studyTopic"></select>
       </label>
@@ -340,9 +361,18 @@
     </div>
 
     <div class="options" id="options"></div>
+    <!-- ✍️ Writing cards: type the answer -->
+    <form class="write-box hidden" id="writeBox" autocomplete="off">
+      <div class="write-inputs" id="writeInputs"></div>
+      <div class="button-row">
+        <button type="submit" class="btn primary" id="btnCheck">✔ Check</button>
+        <button type="button" class="btn" id="btnDontKnow">🤷 I don't know</button>
+      </div>
+      <p class="hint" id="writeHint"></p>
+    </form>
     <div class="feedback hidden" id="feedback"></div>
     <button class="btn primary big full hidden" id="btnNext">Next →</button>
-    <p class="hint center keyboard-hint">Keyboard: 1–4 choose · R replay audio · Enter next</p>
+    <p class="hint center keyboard-hint">Keyboard: 1–4 choose · R replay audio · Enter next · ✍️ Enter = next box / Check</p>
   </section>
 
   <!-- ======================= SESSION SUMMARY ======================= -->
@@ -522,6 +552,9 @@ a large number of = many, numerous</pre>
         played on all your devices. Your own recordings are never replaced.</p>
       <p id="speechInfo" class="speech-info"></p>
       <button class="btn primary" id="btnCreateSpeech">🔊 Create audio now</button>
+      <p id="audioHereInfo" class="speech-info"></p>
+      <button class="btn" id="btnTestAudioFile">▶ Test an audio file</button>
+      <p id="audioTestResult" class="hint"></p>
       <label>Made by
         <select id="sTtsEngine">
           <option value="local">💻 This browser – Kokoro (free, no account)</option>

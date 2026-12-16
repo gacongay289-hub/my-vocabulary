@@ -31,17 +31,23 @@ const MODE_LABELS = {
   'vi-en': 'VI → EN',
   'listen-vi': '🎧 Listening',
   'syn': '≈ Synonym',
-  'ant': '≠ Antonym'
+  'ant': '≠ Antonym',
+  'write-en': '✍️ Write English',
+  'write-syn': '✍️ Write ≈',
+  'write-ant': '✍️ Write ≠'
 };
 
-// "All formats": the order one word goes through in a session (easy to hard).
+// The order one word goes through in a session (easy to hard).
 // ≈ / ≠ only for words that have synonyms / antonyms,
-// EN → VI, 🎧 and VI → EN only for words that have a Vietnamese meaning.
-const FORMAT_ORDER = ['en-vi', 'listen-vi', 'syn', 'ant', 'vi-en'];
+// EN → VI, 🎧, VI → EN and ✍️ English only for words that have a Vietnamese meaning.
+// "All formats" = the first 5 (choose a card); "✍️ Writing" = the last 3 (type the answer).
+const FORMAT_ORDER = ['en-vi', 'listen-vi', 'syn', 'ant', 'vi-en', 'write-en', 'write-syn', 'write-ant'];
 const VIETNAMESE_FORMATS = ['en-vi', 'listen-vi', 'vi-en'];
+const WRITE_FORMATS = ['write-en', 'write-syn', 'write-ant'];
 
 const DEFAULT_SETTINGS = {
-  studyMode: 'all',       // 'all' | 'synant' | 'en-vi' | 'vi-en' | 'listen-vi' | 'mixed'
+  studyMode: 'all',       // 'all' | 'synant' | 'en-vi' | 'vi-en' | 'listen-vi' | 'write' | 'mixed'
+  writeCount: 1,          // ✍️ how many synonyms / antonyms to write on one card: 1, 2 or 3
   studyTopic: '',         // '' = all topics
   newPerDay: 10,          // max NEW words per day (all devices together)
   autoPlay: 'auto',       // 'auto' | 'question' | 'answer' | 'off'
@@ -60,6 +66,9 @@ const OPTION_COUNT = 4;              // answer cards per question
 const PRACTICE_SIZE = 10;            // words in one practice session
 const FAST_ANSWER_SECONDS = 5;       // correct within 5 s  -> "easy"
 const SLOW_ANSWER_SECONDS = 12;      // correct after 12 s  -> "hard"
+const WRITE_FAST_SECONDS = 10;       // ✍️ typing takes longer: per box, within 10 s -> "easy"
+const WRITE_SLOW_SECONDS = 25;       // ✍️ per box, after 25 s -> "hard"
+const MAX_WRITE_COUNT = 3;           // ✍️ at most 3 boxes on one card
 const REPEAT_GAP = 3;                // a wrong word comes back after 3 other cards
 const STEP_GAP = 5;                  // "All formats": the next format of a word comes after 5 other cards
 const BACKUP_REMINDER_DAYS = 7;      // remind to export after 7 days
@@ -415,6 +424,8 @@ function upgradeSettings(settings) {
   if (settings.studyMode === 'all3') {
     settings.studyMode = 'all';
   }
+  const writeCount = Number(settings.writeCount);
+  settings.writeCount = (writeCount >= 1 && writeCount <= MAX_WRITE_COUNT) ? Math.round(writeCount) : 1;
   return settings;
 }
 
@@ -446,11 +457,14 @@ async function loadDeviceId() {
    Forgot     -> back to 1 day, and ease goes down (the word comes more often)
    ========================================================================== */
 
-// Turn a multiple-choice answer into an SM-2 quality score (0–5)
-function answerQuality(isCorrect, secondsTaken) {
+// Turn an answer into an SM-2 quality score (0–5).
+// fastSeconds / slowSeconds: optional – typing (✍️) gets more time than choosing a card.
+function answerQuality(isCorrect, secondsTaken, fastSeconds, slowSeconds) {
+  const fastLimit = fastSeconds || FAST_ANSWER_SECONDS;
+  const slowLimit = slowSeconds || SLOW_ANSWER_SECONDS;
   if (!isCorrect) return 1;                                // forgot
-  if (secondsTaken <= FAST_ANSWER_SECONDS) return 5;       // easy
-  if (secondsTaken >= SLOW_ANSWER_SECONDS) return 3;       // hard
+  if (secondsTaken <= fastLimit) return 5;                 // easy
+  if (secondsTaken >= slowLimit) return 3;                 // hard
   return 4;                                                // good
 }
 
@@ -603,10 +617,89 @@ function renderStreakBadge() {
    card or "Next", so the audio is allowed to play.
    ========================================================================== */
 
-let currentAudio = null;
+let currentAudio = null;      // the <audio> element while a file plays (null = nothing playing)
 let currentAudioUrl = null;
+let sharedAudio = null;       // ONE <audio> element for the whole app (see unlockAudio)
+let audioUnlocked = false;    // iPhone / iPad: true once a tap has played sound
+let audioRequest = 0;         // +1 for every new sound: a late download never plays over the next card
+let lastAudioProblem = '';    // the last playing problem (shown in Settings → Audio files)
+let silentAudioUrl = '';
+const retriedAudioIds = new Set();   // words whose file was downloaded again after it could not play
+const AUDIO_WAIT_MS = 5000;   // a file still downloading: wait at most 5 s, then use the browser voice
+
+function isAppleTouchDevice() {
+  const appleTablet = navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent);
+  return /iPhone|iPad|iPod/.test(navigator.userAgent) || appleTablet;
+}
+
+function getSharedAudio() {
+  if (!sharedAudio) {
+    sharedAudio = document.createElement('audio');
+    sharedAudio.preload = 'auto';
+    sharedAudio.setAttribute('playsinline', '');
+    sharedAudio.addEventListener('ended', () => {
+      if (currentAudio === sharedAudio) {
+        currentAudio = null;
+      }
+    });
+  }
+  return sharedAudio;
+}
+
+// 0.1 s of silence as a WAV file (to unlock sound on iPhone)
+function getSilentAudioUrl() {
+  if (!silentAudioUrl) {
+    const sampleRate = 8000;
+    const sampleCount = 800;
+    const buffer = new ArrayBuffer(44 + sampleCount * 2);    // the samples stay 0 = silence
+    const view = new DataView(buffer);
+    const writeText = (offset, text) => {
+      for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+    };
+    writeText(0, 'RIFF');
+    view.setUint32(4, 36 + sampleCount * 2, true);
+    writeText(8, 'WAVE');
+    writeText(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);           // PCM
+    view.setUint16(22, 1, true);           // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeText(36, 'data');
+    view.setUint32(40, sampleCount * 2, true);
+    silentAudioUrl = URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+  }
+  return silentAudioUrl;
+}
+
+// iPhone / iPad: Safari only lets sound start from a tap. Playing a silent sound on your
+// first tap "unlocks" the app's <audio> element, so later sounds can play too – e.g. a file
+// that finished downloading a second after the card appeared.
+function unlockAudio() {
+  if (audioUnlocked || !isAppleTouchDevice()) return;
+  if (currentAudio) {                      // this tap already started a real sound
+    audioUnlocked = true;
+    return;
+  }
+  const audio = getSharedAudio();
+  audio.src = getSilentAudioUrl();
+  const attempt = audio.play();
+  if (attempt && attempt.then) {
+    attempt.then(() => {
+      audioUnlocked = true;
+      if (!currentAudio) {
+        audio.pause();                     // never stop a real sound that started meanwhile
+      }
+    }).catch(() => {
+      // not unlocked yet (e.g. a real sound took over): the next tap tries again
+    });
+  }
+}
 
 function stopAudio() {
+  audioRequest = audioRequest + 1;         // a sound still waiting for its download will not play
   if (currentAudio) {
     currentAudio.pause();
     currentAudio = null;
@@ -620,26 +713,75 @@ function stopAudio() {
   }
 }
 
-// Play an audio Blob. If it cannot play, read the fallback text aloud instead.
-function playAudioBlob(blob, fallbackText) {
+// Play an audio Blob. Resolves to what happened: 'file' | 'voice' | 'blocked' | 'stopped'.
+// If the file cannot play: download it again once (iPhone), else read fallbackText aloud.
+function playAudioBlob(blob, fallbackText, word) {
   stopAudio();
+  const request = audioRequest;
+  const audio = getSharedAudio();
   currentAudioUrl = URL.createObjectURL(blob);
-  currentAudio = new Audio(currentAudioUrl);
-  currentAudio.play().catch(error => {
-    console.warn('Cannot play the audio file, using the voice instead:', error);
-    if (fallbackText) {
-      speakText(fallbackText);
+  audio.src = currentAudioUrl;
+  currentAudio = audio;
+  const attempt = audio.play() || Promise.resolve();
+  return attempt.then(() => {
+    lastAudioProblem = '';
+    return 'file';
+  }).catch(error => {
+    if (request !== audioRequest || error.name === 'AbortError') {
+      return 'stopped';                    // another sound started, or it was stopped on purpose
     }
+    return handleAudioError(error, fallbackText, word, request);
   });
 }
 
+async function handleAudioError(error, fallbackText, word, request) {
+  console.warn('Cannot play the audio file:', error);
+  if (error.name === 'NotAllowedError') {
+    // The browser wants a tap first (the voice would be blocked too)
+    lastAudioProblem = 'The browser blocked the sound until you tap – tap 🔊 to hear the word.';
+    showToast('🔊 Tap the speaker button to hear the word');
+    return 'blocked';
+  }
+  // The file could not be read or played. On iPhone a file kept in the browser database can go bad:
+  // throw the copy on this device away and download it again from the cloud (once per word).
+  if (word && word.audioPath && !retriedAudioIds.has(word.id) && typeof ensureMedia === 'function') {
+    retriedAudioIds.add(word.id);
+    word.audio = null;
+    await ensureMedia(word);
+    if (request === audioRequest && word.audio) {
+      return playAudioBlob(word.audio, fallbackText, word);
+    }
+  }
+  lastAudioProblem = 'An audio file could not be played on this device (' + error.name + ').';
+  if (request === audioRequest && fallbackText) {
+    speakText(fallbackText);
+    return 'voice';
+  }
+  return 'stopped';
+}
+
+// Resolves to 'file' | 'voice' | 'blocked' | 'stopped' (see playAudioBlob)
 function playWordAudio(word) {
   if (word.audio) {
-    playAudioBlob(word.audio, word.english);
-  } else {
-    // No audio file on this device (yet): the browser voice reads the word
-    speakText(word.english);
+    return playAudioBlob(word.audio, word.english, word);
   }
+  // The audio file is in the cloud but not on this device yet: download it now, then play it
+  if (word.audioPath && typeof ensureMedia === 'function') {
+    stopAudio();
+    const request = audioRequest;
+    const timeout = new Promise(resolve => setTimeout(resolve, AUDIO_WAIT_MS));
+    return Promise.race([ensureMedia(word), timeout]).then(() => {
+      if (request !== audioRequest) return 'stopped';      // you moved on to another card
+      if (word.audio) {
+        return playAudioBlob(word.audio, word.english, word);
+      }
+      speakText(word.english);
+      return 'voice';
+    });
+  }
+  // No audio file for this word: the browser voice reads it
+  speakText(word.english);
+  return Promise.resolve('voice');
 }
 
 function speakText(text) {
@@ -866,15 +1008,21 @@ function linkedKeys(linkMap, text) {
   return found ? Array.from(found.keys()) : [];
 }
 
+function isWriteMode(mode) {
+  return WRITE_FORMATS.includes(mode);
+}
+
 // Formats this word CAN have, from what you filled in
 function availableFormats(word, links) {
   const hasVietnamese = word.vietnamese !== '';
   const hasSynonyms = linkedTexts(links.synonyms, word.english).length > 0;
   const hasAntonyms = linkedTexts(links.antonyms, word.english).length > 0;
+  const canWrite = Boolean(byId('writeBox'));          // an older cached index.html has no typing box
   return FORMAT_ORDER.filter(format => {
-    if (format === 'syn') return hasSynonyms;
-    if (format === 'ant') return hasAntonyms;
-    return hasVietnamese;                               // EN → VI, 🎧, VI → EN
+    if (isWriteMode(format) && !canWrite) return false;
+    if (format === 'syn' || format === 'write-syn') return hasSynonyms;
+    if (format === 'ant' || format === 'write-ant') return hasAntonyms;
+    return hasVietnamese;                               // EN → VI, 🎧, VI → EN, ✍️ English
   });
 }
 
@@ -885,13 +1033,16 @@ function pickModes(word, links) {
   if (setting === 'synant') {
     return available.filter(format => format === 'syn' || format === 'ant');
   }
+  if (setting === 'write') {
+    return available.filter(format => isWriteMode(format));  // ✍️ English, ✍️ ≈, ✍️ ≠
+  }
   if (setting === 'mixed') {
-    return available.length > 0 ? [randomItem(available)] : [];
+    return available.length > 0 ? [randomItem(available)] : [];   // choosing AND writing formats
   }
   if (VIETNAMESE_FORMATS.includes(setting)) {
     return available.includes(setting) ? [setting] : [];     // one fixed format
   }
-  return available;                                         // 'all' (or an unknown value): every format
+  return available.filter(format => !isWriteMode(format));  // 'all' (or an unknown value): every card format
 }
 
 /* ==========================================================================
@@ -957,6 +1108,13 @@ function renderDashboard() {
   document.querySelectorAll('input[name="studyMode"]').forEach(radio => {
     radio.checked = (radio.value === app.settings.studyMode);
   });
+  // ✍️ "How many to write" only matters when writing cards can come
+  const writeCountRow = byId('writeCountRow');
+  if (writeCountRow) {
+    const showCount = app.settings.studyMode === 'write' || app.settings.studyMode === 'mixed';
+    writeCountRow.classList.toggle('hidden', !showCount);
+    setFieldValue('writeCount', String(app.settings.writeCount));
+  }
 
   // Numbers
   const links = buildLinkIndex(app.words);
@@ -995,6 +1153,8 @@ function renderDashboard() {
       hint += ' = ' + cardCount + ' cards (each word in all its formats: EN → VI, 🎧, ≈, ≠, VI → EN).';
     } else if (app.settings.studyMode === 'synant') {
       hint += ' with synonyms / antonyms = ' + cardCount + ' cards (≈ and ≠ only).';
+    } else if (app.settings.studyMode === 'write') {
+      hint += ' = ' + cardCount + ' cards (you type: ✍️ the English word, ≈ synonyms, ≠ antonyms).';
     } else {
       hint += '.';
     }
@@ -1091,6 +1251,13 @@ function makeCard(word, modes, step, links) {
   }
   if (mode === 'ant') {
     card.answer = randomItem(linkedTexts(links.antonyms, word.english));   // to find
+  }
+  // ✍️ how many boxes: 1 for the English word; for ≈ / ≠ your setting (1–3),
+  // but never more than the list has. Kept when the card comes back after a mistake.
+  card.writeCount = 1;
+  if (mode === 'write-syn' || mode === 'write-ant') {
+    const listSize = writeList(word, mode, links).length;
+    card.writeCount = Math.max(1, Math.min(Number(app.settings.writeCount) || 1, listSize));
   }
   return card;
 }
@@ -1282,8 +1449,10 @@ function fillOptions(options, candidates, blocked) {
 
 // In VI → EN the English audio gives the answer away, so it waits until you answer
 // (unless you chose "Always when the card appears" in Settings).
+// Same for ✍️ English: you see the Vietnamese and write the word yourself.
 function canHearBeforeAnswer(mode) {
-  return mode !== 'vi-en' || app.settings.autoPlay === 'question';
+  const audioGivesAnswer = (mode === 'vi-en' || mode === 'write-en');
+  return !audioGivesAnswer || app.settings.autoPlay === 'question';
 }
 
 // 🔊 reads the big text on the card: the synonym on a ≈ card, otherwise the word
@@ -1303,7 +1472,7 @@ function shouldPlayAudio(moment, mode) {
   if (setting === 'question') return moment === 'question';
   if (setting === 'answer') return moment === 'answer';
   // 'auto'
-  if (mode === 'vi-en') return moment === 'answer';
+  if (mode === 'vi-en' || mode === 'write-en') return moment === 'answer';
   return moment === 'question';
 }
 
@@ -1318,7 +1487,7 @@ function showNextCard() {
   const item = session.queue.shift();
   session.current = {
     item: item,
-    options: buildOptions(item.word, item.mode, item),
+    options: isWriteMode(item.mode) ? [] : buildOptions(item.word, item.mode, item),   // ✍️ no cards
     startTime: Date.now(),
     answered: false,
     wasNew: isNewWord(item.word)
@@ -1332,10 +1501,12 @@ function showNextCard() {
 
   renderCardFace();
   renderOptions();
+  renderWriteBox();
   renderProgress();
   byId('feedback').classList.add('hidden');
   byId('btnNext').classList.add('hidden');
   window.scrollTo(0, 0);                  // phone: start each card at the top
+  focusFirstWriteBox();
 
   if (shouldPlayAudio('question', item.mode)) {
     playCardAudio(item);
@@ -1403,6 +1574,11 @@ function renderCardFace() {
     setPromptText(prompt, current.item.prompt, '', 'Which word has the SAME meaning?');
   } else if (mode === 'ant') {
     setPromptText(prompt, word.english, word.pronunciation, 'Which word means the OPPOSITE?');
+  } else if (mode === 'write-en') {
+    setPromptText(prompt, word.vietnamese, '', writeQuestion(current.item));
+    prompt.classList.add('vietnamese');
+  } else if (mode === 'write-syn' || mode === 'write-ant') {
+    setPromptText(prompt, word.english, word.pronunciation, writeQuestion(current.item));
   } else {
     // EN → VI, or Listening after answering: pronunciation under the big word
     setPromptText(prompt, word.english, word.pronunciation, '');
@@ -1432,6 +1608,7 @@ function setPromptText(prompt, text, pronunciation, question) {
 
 function renderOptions() {
   const options = app.session.current.options;
+  byId('options').classList.toggle('hidden', isWriteMode(app.session.current.item.mode));
   byId('options').innerHTML = options.map((option, index) => `
     <button class="option" data-index="${index}">
       <span class="option-number">${index + 1}</span>
@@ -1456,16 +1633,12 @@ async function chooseOption(index) {
   if (!session || !session.current || session.current.answered) return;
   const current = session.current;
   const chosen = current.options[index];
-  if (!chosen) return;                         // e.g. key "4" when there are only 3 cards
+  if (!chosen) return;                         // e.g. key "4" when there are only 3 cards (or a ✍️ card)
 
   current.answered = true;
-  const word = current.item.word;
-  const mode = current.item.mode;
   const isCorrect = chosen.isCorrect;
-  const secondsTaken = (Date.now() - current.startTime) / 1000;
-  const isFirstTry = !current.item.isRepeat;
 
-  // 1. Colour the answer cards
+  // Colour the answer cards
   document.querySelectorAll('#options .option').forEach((button, i) => {
     button.disabled = true;
     if (current.options[i].isCorrect) {
@@ -1475,8 +1648,23 @@ async function chooseOption(index) {
     }
   });
 
-  // 2. Score – only the FIRST try of each card counts (not the repeat after a mistake)
+  await completeAnswer(isCorrect, scheduleText => {
+    renderFeedback(isCorrect, chosen, current.item, scheduleText);
+  });
+}
+
+// After an answer (a card chosen, or ✍️ "Check"): score, repeat, next format, show, save.
+// showResult(scheduleText) draws the feedback box.
+async function completeAnswer(isCorrect, showResult) {
+  const session = app.session;
+  const current = session.current;
   const item = current.item;
+  const word = item.word;
+  const mode = item.mode;
+  const secondsTaken = (Date.now() - current.startTime) / 1000;
+  const isFirstTry = !item.isRepeat;
+
+  // 1. Score – only the FIRST try of each card counts (not the repeat after a mistake)
   const isLastStep = (item.step === item.modes.length - 1);
   let scheduleText = '';
   let scheduledNow = false;
@@ -1486,7 +1674,12 @@ async function chooseOption(index) {
       session.correct = session.correct + 1;
     }
     const result = getWordResult(session, word);
-    result.qualities.push(answerQuality(isCorrect, secondsTaken));
+    if (isWriteMode(mode)) {
+      const boxes = item.writeCount || 1;
+      result.qualities.push(answerQuality(isCorrect, secondsTaken, WRITE_FAST_SECONDS * boxes, WRITE_SLOW_SECONDS * boxes));
+    } else {
+      result.qualities.push(answerQuality(isCorrect, secondsTaken));
+    }
 
     if (session.isPractice) {
       scheduleText = 'Practice – review date not changed';
@@ -1499,21 +1692,21 @@ async function chooseOption(index) {
     }
   }
 
-  // 3. Wrong answer -> the same card (same synonym / antonym) comes back a little later
+  // 2. Wrong answer -> the same card (same synonym / antonym) comes back a little later
   if (!isCorrect) {
     const position = Math.min(REPEAT_GAP, session.queue.length);
     session.queue.splice(position, 0, Object.assign({}, item, { isRepeat: true }));
   }
 
-  // 3b. "All formats" -> the next format of this word comes after a few other cards
+  // 2b. Several formats -> the next format of this word comes after a few other cards
   if (isFirstTry && !isLastStep) {
     const position = Math.min(STEP_GAP, session.queue.length);
     session.queue.splice(position, 0, makeCard(word, item.modes, item.step + 1, session.links));
   }
 
-  // 4. Show the answer (audio is played here, still inside the tap)
+  // 3. Show the answer (audio is played here, still inside the tap)
   renderCardFace();
-  renderFeedback(isCorrect, chosen, item, scheduleText);
+  showResult(scheduleText);
   renderProgress();
   byId('btnNext').classList.remove('hidden');
   byId('btnNext').scrollIntoView({ behavior: 'smooth', block: 'nearest' });   // phone: bring Next into view
@@ -1521,7 +1714,7 @@ async function chooseOption(index) {
     playCardAudio(item);
   }
 
-  // 5. Save on this device, then sync a few seconds later
+  // 4. Save on this device, then sync a few seconds later
   if (isFirstTry) {
     try {
       if (scheduledNow) {
@@ -1538,14 +1731,20 @@ async function chooseOption(index) {
   }
 }
 
-function renderFeedback(isCorrect, chosen, card, scheduleText) {
+// writeDetailHtml: only for ✍️ cards – what you typed, box by box (instead of "You chose …")
+function renderFeedback(isCorrect, chosen, card, scheduleText, writeDetailHtml) {
   const word = card.word;
   let html;
   if (isCorrect) {
     html = '<div class="result good">✅ Correct!</div>';
   } else {
     html = '<div class="result bad">❌ Not quite</div>';
-    html += '<div class="hint">' + escapeHtml(explainWrongChoice(chosen, card)) + '</div>';
+    if (writeDetailHtml === undefined) {
+      html += '<div class="hint">' + escapeHtml(explainWrongChoice(chosen, card)) + '</div>';
+    }
+  }
+  if (writeDetailHtml !== undefined) {
+    html += writeDetailHtml;
   }
 
   // ≈ / ≠ cards: the pair you just practised
@@ -1613,6 +1812,341 @@ function explainWrongChoice(chosen, card) {
     return 'You chose “' + chosen.text + '”.';
   }
   return 'You chose “' + chosen.text + '” = ' + meaning;
+}
+
+/* ---------- ✍️ Writing cards: you TYPE the answer ----------
+   write-en  : the Vietnamese is shown – type the English word
+   write-syn : the word is shown – type 1, 2 or 3 words with the SAME meaning
+   write-ant : the word is shown – type 1, 2 or 3 words with the OPPOSITE meaning
+   Pass = everything you typed is in the word's list (≈ / ≠ lists count both ways,
+   like the choosing cards). Upper/lower case, extra spaces and a leading "to " do not matter;
+   spelling does. */
+
+// The texts accepted on a ✍️ ≈ / ≠ card
+function writeList(word, mode, links) {
+  if (mode === 'write-syn') return linkedTexts(links.synonyms, word.english);
+  if (mode === 'write-ant') return linkedTexts(links.antonyms, word.english);
+  return [];
+}
+
+function countWords(text) {
+  return normalizeText(text).split(' ').filter(part => part !== '').length;
+}
+
+// The small line under the big text on a ✍️ card
+function writeQuestion(card) {
+  if (card.mode === 'write-en') {
+    const wordCount = countWords(card.word.english);
+    return wordCount > 1 ? 'Write it in English (' + wordCount + ' words)' : 'Write it in English';
+  }
+  const links = (app.session && app.session.links) || buildLinkIndex(app.words);
+  const listSize = writeList(card.word, card.mode, links).length;
+  const count = card.writeCount || 1;
+  let text = 'Write ' + count + (count === 1 ? ' word' : ' words');
+  text += card.mode === 'write-syn' ? ' with the SAME meaning' : ' with the OPPOSITE meaning';
+  if (listSize > count) {
+    text += ' (your list has ' + listSize + ')';
+  }
+  return text;
+}
+
+// "  To Reduce. " -> "reduce"   ("’" and "'" are the same, a leading "to " is ignored)
+function normalizeAnswer(text) {
+  let answer = normalizeText(text)
+    .replace(/[‘’`´]/g, "'")
+    .replace(/^["“”'.,!?;:()\[\]]+/, '')
+    .replace(/["“”'.,!?;:()\[\]]+$/, '')
+    .trim();
+  const withoutTo = answer.match(/^to\s+(.+)$/);
+  if (withoutTo) {
+    answer = withoutTo[1];
+  }
+  return answer;
+}
+
+// "realise / realize" -> both are accepted (and the full text too)
+function answerVariants(text) {
+  const variants = new Set([normalizeAnswer(text)]);
+  if (String(text).includes('/')) {
+    String(text).split('/').forEach(part => {
+      const key = normalizeAnswer(part);
+      if (key) variants.add(key);
+    });
+  }
+  variants.delete('');
+  return variants;
+}
+
+// How many letters differ (insert, delete, change): "reduse" -> "reduce" = 1
+function editDistance(first, second) {
+  const previousRow = [];
+  for (let j = 0; j <= second.length; j++) {
+    previousRow.push(j);
+  }
+  for (let i = 1; i <= first.length; i++) {
+    const currentRow = [i];
+    for (let j = 1; j <= second.length; j++) {
+      const changeCost = first[i - 1] === second[j - 1] ? 0 : 1;
+      const deleted = previousRow[j] + 1;
+      const inserted = currentRow[j - 1] + 1;
+      const changed = previousRow[j - 1] + changeCost;
+      currentRow.push(Math.min(deleted, inserted, changed));
+    }
+    for (let j = 0; j <= second.length; j++) {
+      previousRow[j] = currentRow[j];
+    }
+  }
+  return previousRow[second.length];
+}
+
+// A spelling mistake, not another word: 1 letter off (2 for longer words)
+function isCloseSpelling(typedKey, rightKey) {
+  if (!typedKey || !rightKey || typedKey === rightKey) return false;
+  const allowed = rightKey.length >= 7 ? 2 : 1;
+  return rightKey.length >= 3 && editDistance(typedKey, rightKey) <= allowed;
+}
+
+function writeInputs() {
+  return Array.from(document.querySelectorAll('#writeInputs input'));
+}
+
+// Draw the typing boxes for the current card (or hide them on a choosing card)
+function renderWriteBox() {
+  const box = byId('writeBox');
+  if (!box) return;
+  const current = app.session.current;
+  const item = current.item;
+  if (!isWriteMode(item.mode)) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  const holder = byId('writeInputs');
+  holder.innerHTML = '';
+  const count = item.writeCount || 1;
+  for (let i = 0; i < count; i++) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.spellcheck = false;                              // the browser must not fix your spelling
+    input.setAttribute('autocorrect', 'off');              // iPhone: no auto-correct
+    input.setAttribute('autocapitalize', 'none');
+    input.setAttribute('enterkeyhint', i < count - 1 ? 'next' : 'done');
+    if (item.mode === 'write-en') {
+      input.placeholder = 'English';
+    } else {
+      input.placeholder = (item.mode === 'write-syn' ? '≈ Same meaning ' : '≠ Opposite ') + (count > 1 ? (i + 1) : '');
+    }
+    holder.appendChild(input);
+  }
+  byId('writeHint').textContent = '';
+  byId('btnCheck').disabled = false;
+  byId('btnDontKnow').disabled = false;
+}
+
+function focusFirstWriteBox() {
+  const inputs = writeInputs();
+  const current = app.session && app.session.current;
+  if (inputs.length > 0 && current && isWriteMode(current.item.mode)) {
+    inputs[0].focus({ preventScroll: true });
+  }
+}
+
+// Enter in a box: go to the next empty box, or Check when all are filled
+function handleWriteKeys(event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  const current = app.session && app.session.current;
+  if (!current) return;
+  if (current.answered) {
+    goNext();                                  // the key reached the (now locked) box: Enter = Next
+    return;
+  }
+  const inputs = writeInputs();
+  const index = inputs.indexOf(event.target);
+  const nextEmpty = inputs.find((input, i) => i > index && input.value.trim() === '');
+  if (nextEmpty) {
+    nextEmpty.focus();
+  } else {
+    checkWriting(false);
+  }
+}
+
+// ✍️ English: check the word you typed
+function checkEnglishAnswer(word, typedText, links) {
+  const typedKey = normalizeAnswer(typedText);
+  const rightKeys = answerVariants(word.english);
+  if (!typedKey) {
+    return { isCorrect: false, tryAgain: '', items: [{ text: '', ok: false, note: 'empty', box: 0 }] };
+  }
+  if (rightKeys.has(typedKey)) {
+    return { isCorrect: true, tryAgain: '', items: [{ text: typedText.trim(), ok: true, note: '', box: 0 }] };
+  }
+
+  // Also right, but not the word of this card: a synonym, or another word with the same Vietnamese
+  const vietnameseKey = normalizeText(word.vietnamese);
+  const isSynonym = linkedTexts(links.synonyms, word.english).some(text => answerVariants(text).has(typedKey));
+  const sameMeaningWord = app.words.find(other =>
+    other.id !== word.id && !other.deleted && answerVariants(other.english).has(typedKey)
+    && vietnameseKey && normalizeText(other.vietnamese) === vietnameseKey);
+  if (isSynonym || sameMeaningWord) {
+    return {
+      isCorrect: false,
+      tryAgain: '“' + typedText.trim() + '” also has this meaning – but this card wants another word. Try again.',
+      items: []
+    };
+  }
+
+  // Wrong: say why if we can
+  let note = '';
+  const mainKey = normalizeAnswer(word.english);
+  const isAntonym = linkedTexts(links.antonyms, word.english).some(text => answerVariants(text).has(typedKey));
+  const otherWord = app.words.find(other => other.id !== word.id && !other.deleted && answerVariants(other.english).has(typedKey));
+  if (isCloseSpelling(typedKey, mainKey)) {
+    note = 'so close – check the spelling';
+  } else if (isAntonym) {
+    note = 'that is the OPPOSITE';
+  } else if (otherWord && otherWord.vietnamese) {
+    note = '“' + otherWord.english + '” = ' + otherWord.vietnamese;
+  }
+  return { isCorrect: false, tryAgain: '', items: [{ text: typedText.trim(), ok: false, note: note, box: 0 }] };
+}
+
+// ✍️ ≈ / ≠: every text you typed must be in the list, and you need enough different ones.
+// You may also type several in one box, separated by commas.
+function checkListAnswers(word, mode, typedTexts, count, links) {
+  const accepted = writeList(word, mode, links);
+  const otherList = (mode === 'write-syn') ? linkedTexts(links.antonyms, word.english)
+                                           : linkedTexts(links.synonyms, word.english);
+  const wordKeys = answerVariants(word.english);
+  const usedTexts = new Set();                 // accepted texts already written (no point twice)
+  const items = [];
+
+  typedTexts.forEach((typedText, boxIndex) => {
+    String(typedText).split(/[,;]/).forEach(part => {
+      const text = part.trim();
+      const key = normalizeAnswer(text);
+      if (!key) return;                        // empty part
+      const match = accepted.find(candidate => answerVariants(candidate).has(key));
+      if (match && usedTexts.has(match)) {
+        items.push({ text: text, ok: false, note: 'you wrote this one twice', box: boxIndex });
+      } else if (match) {
+        usedTexts.add(match);
+        items.push({ text: text, ok: true, note: '', box: boxIndex });
+      } else {
+        let note = '';
+        const closeMatch = accepted.find(candidate =>
+          !usedTexts.has(candidate) && isCloseSpelling(key, normalizeAnswer(candidate)));
+        if (wordKeys.has(key)) {
+          note = 'that is the word itself';
+        } else if (otherList.some(candidate => answerVariants(candidate).has(key))) {
+          note = (mode === 'write-syn') ? 'that is the OPPOSITE' : 'that has the SAME meaning';
+        } else if (closeMatch) {
+          note = 'so close to “' + closeMatch + '” – check the spelling';
+        } else {
+          note = 'not in your list';
+        }
+        items.push({ text: text, ok: false, note: note, box: boxIndex });
+      }
+    });
+  });
+
+  // Not enough answers: show the missing ones as empty
+  const missing = count - items.length;
+  for (let i = 0; i < missing; i++) {
+    items.push({ text: '', ok: false, note: 'empty', box: -1 });
+  }
+  const isCorrect = items.length >= count && items.every(item => item.ok) && usedTexts.size >= count;
+  return { isCorrect: isCorrect, tryAgain: '', items: items };
+}
+
+// "Check" (giveUp = "I don't know")
+function checkWriting(giveUp) {
+  const session = app.session;
+  if (!session || !session.current || session.current.answered) return;
+  const current = session.current;
+  const item = current.item;
+  if (!isWriteMode(item.mode)) return;
+
+  const inputs = writeInputs();
+  const typedTexts = inputs.map(input => input.value);
+  let check;
+  if (item.mode === 'write-en') {
+    check = checkEnglishAnswer(item.word, typedTexts[0] || '', session.links);
+  } else {
+    check = checkListAnswers(item.word, item.mode, typedTexts, item.writeCount || 1, session.links);
+  }
+
+  // Another right word, but not this card's word: no mistake – type again
+  if (check.tryAgain && !giveUp) {
+    byId('writeHint').textContent = '💡 ' + check.tryAgain;
+    if (inputs[0]) {
+      inputs[0].select();
+      inputs[0].focus();
+    }
+    return;
+  }
+  if (giveUp) {
+    check.isCorrect = false;
+  }
+
+  current.answered = true;
+  // Leave the box: the next Enter means "Next", and the phone keyboard closes
+  if (document.activeElement && document.activeElement.closest && document.activeElement.closest('#writeBox')) {
+    document.activeElement.blur();
+  }
+  // Colour the boxes: green = all right, red = something wrong (empty boxes red only if you failed)
+  inputs.forEach((input, boxIndex) => {
+    const boxItems = check.items.filter(entry => entry.box === boxIndex);
+    const boxIsEmpty = input.value.trim() === '';
+    input.disabled = true;
+    if (boxItems.length > 0 && boxItems.every(entry => entry.ok)) {
+      input.classList.add('ok');
+    } else if (!boxIsEmpty || !check.isCorrect) {
+      input.classList.add('bad');
+    }
+  });
+  byId('btnCheck').disabled = true;
+  byId('btnDontKnow').disabled = true;
+  byId('writeHint').textContent = '';
+
+  const detailHtml = writeDetailHtml(check, giveUp);
+  completeAnswer(check.isCorrect, scheduleText => {
+    renderFeedback(check.isCorrect, null, item, scheduleText, detailHtml);
+  });
+}
+
+// What you typed, one line per answer: ✔ decrease / ✘ increase – that is the OPPOSITE
+function writeDetailHtml(check, giveUp) {
+  const lines = check.items
+    .filter(entry => !(giveUp && entry.text === ''))
+    .map(entry => {
+      const shown = entry.text === '' ? '(empty)' : '“' + entry.text + '”';
+      let line = (entry.ok ? '✔ ' : '✘ ') + escapeHtml(shown);
+      if (entry.note && entry.note !== 'empty') {
+        line += ' <span class="muted">– ' + escapeHtml(entry.note) + '</span>';
+      }
+      return '<li class="' + (entry.ok ? 'ok' : 'bad') + '">' + line + '</li>';
+    });
+  let html = '';
+  if (giveUp) {
+    html += '<div class="hint">You chose “I don’t know” – here is the answer.</div>';
+  }
+  if (lines.length > 0) {
+    html += '<ul class="write-results">' + lines.join('') + '</ul>';
+  }
+  return html;
+}
+
+function bindWriteEvents() {
+  const box = byId('writeBox');
+  if (!box) return;                            // an older cached index.html
+  box.addEventListener('submit', event => {
+    event.preventDefault();                    // phone "Go" key
+    checkWriting(false);
+  });
+  byId('writeInputs').addEventListener('keydown', handleWriteKeys);
+  byId('btnDontKnow').addEventListener('click', () => checkWriting(true));
 }
 
 function goNext() {
@@ -2399,6 +2933,9 @@ async function importBackup(file) {
 function handleStudyKeys(event) {
   if (!app.session || !isViewActive('study')) return;
   if (event.ctrlKey || event.altKey || event.metaKey) return;
+  // ✍️ typing in a box: "1" or "r" is a letter of your answer, not a shortcut
+  const target = event.target;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
 
   const number = Number(event.key);
   if (event.key.length === 1 && number >= 1 && number <= OPTION_COUNT) {
@@ -2430,6 +2967,13 @@ function bindEvents() {
     saveSettings();
     renderDashboard();
   });
+  const writeCountSelect = byId('writeCount');            // checked: an older cached index.html has no select
+  if (writeCountSelect) {
+    writeCountSelect.addEventListener('change', () => {
+      app.settings.writeCount = Number(writeCountSelect.value);
+      saveSettings();
+    });
+  }
   byId('btnStart').addEventListener('click', () => startSession(false));
   byId('btnPractice').addEventListener('click', () => startSession(true));
   byId('btnBannerExport').addEventListener('click', exportBackup);
@@ -2443,6 +2987,7 @@ function bindEvents() {
   });
   byId('btnNext').addEventListener('click', goNext);
   byId('btnReplay').addEventListener('click', replayAudio);
+  bindWriteEvents();
   byId('btnQuit').addEventListener('click', () => {
     showView('learn');
     showToast('Progress saved');
@@ -2450,6 +2995,9 @@ function bindEvents() {
   });
   byId('btnSummaryBack').addEventListener('click', () => showView('learn'));
   document.addEventListener('keydown', handleStudyKeys);
+  // iPhone / iPad: the first taps unlock sound (see unlockAudio)
+  document.addEventListener('touchend', unlockAudio, { capture: true, passive: true });
+  document.addEventListener('click', unlockAudio, { capture: true });
 
   // Add / edit form
   byId('wordForm').addEventListener('submit', saveWordFromForm);

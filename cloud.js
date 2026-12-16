@@ -624,6 +624,7 @@ async function downloadMissingMedia() {
     if (isViewActive('list')) {
       renderWordList();
     }
+    renderAudioHereInfo();
   }
 }
 
@@ -951,6 +952,64 @@ function renderSpeechPanel() {
   if (localHelp) {
     localHelp.classList.toggle('hidden', engine !== 'local');
   }
+  renderAudioHereInfo();
+}
+
+// Settings → Audio files: what THIS device has (to see quickly why a word has no sound)
+function renderAudioHereInfo() {
+  const info = byId('audioHereInfo');
+  if (!info) return;
+  const words = app.words.filter(word => !word.deleted && word.english);
+  const here = words.filter(word => word.audio).length;
+  const inCloud = words.filter(word => !word.audio && word.audioPath).length;
+  const none = words.filter(word => !word.audio && !word.audioPath).length;
+  let text = '📱 On this device: ' + here + ' of ' + words.length + ' word(s) have their audio file.';
+  if (inCloud > 0) {
+    text += cloud.session
+      ? ' ' + inCloud + ' are still in the cloud – they download after each sync (or when the card appears).'
+      : ' ' + inCloud + ' are in the cloud – sign in to download them.';
+  }
+  if (none > 0) {
+    text += ' ' + none + ' have no audio file yet – make them on your computer ("Create audio now"),'
+          + ' until then the browser voice reads them (on iPhone it is silent when the silent switch is on).';
+  }
+  if (typeof lastAudioProblem === 'string' && lastAudioProblem) {
+    text += ' ⚠ ' + lastAudioProblem;
+  }
+  info.textContent = text;
+  const testButton = byId('btnTestAudioFile');
+  if (testButton) {
+    testButton.disabled = here + inCloud === 0;
+  }
+}
+
+// "▶ Test an audio file": plays one word's file and says what happened
+function testAudioFile() {
+  const result = byId('audioTestResult');
+  const withFile = app.words.filter(word => !word.deleted && word.audio);
+  const inCloud = app.words.filter(word => !word.deleted && !word.audio && word.audioPath);
+  const word = randomItem(withFile.length > 0 ? withFile : inCloud);
+  if (!word) return;
+  if (result) {
+    result.textContent = '⏳ “' + word.english + '”…';
+  }
+  playWordAudio(word).then(outcome => {
+    let text;
+    if (outcome === 'file') {
+      text = '✔ Playing the audio file of “' + word.english + '”. Nothing heard? Turn the volume up '
+           + '(and check Bluetooth headphones).';
+    } else if (outcome === 'voice') {
+      text = '“' + word.english + '”: the file could not be used here, so the browser voice read it. ' + (lastAudioProblem || '');
+    } else if (outcome === 'blocked') {
+      text = '⚠ The browser blocked the sound – tap the button again.';
+    } else {
+      text = 'Stopped.';
+    }
+    if (result) {
+      result.textContent = text;
+    }
+    renderAudioHereInfo();
+  });
 }
 
 /* ---------- Sync status on screen ---------- */
@@ -1150,6 +1209,10 @@ function bindSpeechEvents() {
       queueSpeech(app.words.filter(wordNeedsSpeech), true);
       renderSpeechPanel();
     });
+  }
+  const testButton = byId('btnTestAudioFile');
+  if (testButton) {
+    testButton.addEventListener('click', testAudioFile);
   }
   const engine = byId('sTtsEngine');
   if (engine) {
